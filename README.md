@@ -95,7 +95,8 @@ The gateway, workers and mock all read the same file, a worker service is genera
 k6 runs in Docker on the stack's network. It ramps the arrival rate with a priority mix of 20% high, 50% normal and 30% low.
 
 ```bash
-make loadtest                                        # gpt-4o-mini, ramp to 150 rps over 3m
+make loadtest-quick                                  # ~30s: 20s ramp to 120 rps + 10s hold (gpt-4o-mini)
+make loadtest                                        # gpt-4o-mini, ramp to 150 rps over 3m + 30s hold
 make loadtest MODEL=claude-sonnet MAX_RPS=60 DURATION=2m CHARS=200 TIMEOUT_MS=10000
 ```
 

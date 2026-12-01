@@ -2,6 +2,7 @@
 //   MODEL     model to target (default gpt-4o-mini)
 //   MAX_RPS   peak arrival rate (default 150)
 //   DURATION  length of the ramp (default 3m)
+//   HOLD      how long to hold at MAX_RPS after the ramp (default 30s)
 //   CHARS     message length in characters -> mock latency = ms_per_char x CHARS (default 300)
 // Priority mix: 20% high, 50% normal, 30% low.
 import http from 'k6/http';
@@ -12,6 +13,7 @@ const BASE = __ENV.BASE_URL || 'http://nginx:8080';
 const MODEL = __ENV.MODEL || 'gpt-4o-mini';
 const MAX_RPS = parseInt(__ENV.MAX_RPS || '150');
 const DURATION = __ENV.DURATION || '3m';
+const HOLD = __ENV.HOLD || '30s';
 const CHARS = parseInt(__ENV.CHARS || '300');
 const TIMEOUT_MS = __ENV.TIMEOUT_MS || '5000';
 
@@ -29,7 +31,7 @@ export const options = {
       maxVUs: 2000,
       stages: [
         { target: MAX_RPS, duration: DURATION },
-        { target: MAX_RPS, duration: '30s' },
+        { target: MAX_RPS, duration: HOLD },
       ],
     },
   },
