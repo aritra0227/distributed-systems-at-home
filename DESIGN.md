@@ -292,3 +292,50 @@ The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by prior
 - The client's HTTP connection is not durable. If the gateway pod holding it dies, the client must retry. An `Idempotency-Key` makes that retry free.
 
 **Known single points of failure (local setup):** one Temporal dev server and one nginx.
+
+---
+
+## 8. Load test results
+
+### Tests 1–3: one model, overloaded
+
+All three tests send identical traffic to `gpt-4o-mini`: 80 req/s for 20 s against a 50 req/s ceiling. The mix is 20% interactive, 30% standard and 50% background, from 20 users. Only the headers change between tests. Run them with `make lt-compare`.
+
+| Test | Headers (interactive / standard / background) | interactive | standard | background | **Total success** |
+|---|---|---|---|---|---|
+| 1. baseline | P1+5s / P1+5s / P1+5s | 36.5% | 37.7% | 36.7% | **36.9%** |
+| 2. timeouts | P1+5s / P1+15s / P1+30s | 33.1% | 100% | 100% | **86.6%** |
+| 3. priority | P0+5s / P1+15s / P2+30s | 100% (p99 2.3 s) | 100% (p99 2.2 s) | 100% (p99 13.3 s) | **100%** |
+
+**Test 1, uniform short timeouts: goodput collapses.**
+- The queue is FIFO within a priority. Once the backlog exceeds 5 s, every task a worker picks up is close to its deadline.
+- Inference then pushes it past the deadline, the call is aborted, and the slot is wasted.
+- Only 37% succeed, even though the model runs at full speed.
+
+**Test 2, longer timeouts for background work.**
+- Background work now survives the burst and completes as the backlog drains after it.
+- Interactive requests still sit behind it in FIFO order and fail.
+
+**Test 3, priority plus timeouts.**
+- Urgent work jumps the queue: P0 and P1 succeed with ~1 s p50.
+- P2 waits up to ~13 s but is within its 30 s budget, so everything succeeds.
+- Takeaway: **giving lower-priority work a longer timeout turns a burst into a delay instead of a failure.**
+
+### Test 4: every model at ~1.5× capacity for 15 s (`make lt-4-all-models`)
+
+- **Success:** 99.2% overall, ranging from 96.9% to 100% per model.
+- **P0 latency:** p99 3.7 s.
+- **P2 latency:** p99 18 s, within its 30 s budget.
+- **Failures:** 11 P0 requests exceeded their 5 s budget, mostly on `claude-sonnet`, whose inference alone takes 1.5 s.
+
+### What broke under load, and what changed
+
+| # | What broke | Fix |
+|---|---|---|
+| 1 | Count-based backlog caps admitted requests that then timed out anyway: 200 queued tasks at 50/s is a 4 s wait. Result: 504s after the full wait. | Removed the caps (now an optional safety valve). The deadline is the only limit, and priority plus per-class timeouts decide who succeeds. |
+| 2 | Same priority with the same short timeout collapsed goodput (test 1) | Per-class timeouts and P0/P1/P2 (tests 2–3) |
+| 3 | **nginx ran out of file descriptors.** Each waiting request holds 2 sockets for up to 30 s, which produced `socket() failed (24)` and 500s. | `worker_rlimit_nofile` / `ulimits` raised to 65535 |
+| 4 | Priority ordering was only approximate. Temporal splits a task queue into 4 partitions and orders by priority per partition, so P0 p99 was 10 s in test 4. | 1 partition per task queue (P0 p99 dropped to 3.7 s; this run also had fix 3) |
+| 5 | Deadline timeouts were reported as 502. The gRPC deadline reached Temporal before the gateway's own timer fired, so the error was a stream reset, not a timeout. | Classify by the clock: if the deadline has passed, return 504 |
+| 6 | Retries could run past the client's deadline. The SDK derives the activity deadline from the current attempt's schedule time. | Pass the absolute deadline in the activity input; the activity context ends there and aborts the in-flight call |
+| 7 | `claude-sonnet` took 20 s in the mock. The Anthropic adapter defaults `max_tokens` to 1024, and the mock used it as the output length. | Mock output = prompt length capped by `max_tokens` |
