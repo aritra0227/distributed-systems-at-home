@@ -55,7 +55,8 @@ make down     # stop (make down ARGS=-v also wipes Temporal state)
 ```bash
 curl -s http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "X-Priority: high" \
+  -H "X-Priority: P0" \
+  -H "X-User-Id: alice" \
   -H "X-Timeout-Ms: 5000" \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}'
 
@@ -67,13 +68,14 @@ The official OpenAI SDK works too:
 ```python
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="local")
 client.chat.completions.create(model="claude-sonnet", messages=[{"role": "user", "content": "hi"}],
-                               extra_headers={"X-Priority": "low", "X-Timeout-Ms": "3000"})
+                               extra_headers={"X-Priority": "P2", "X-Timeout-Ms": "30000", "X-User-Id": "alice"})
 ```
 
 | Header | Values |
 |---|---|
-| `X-Priority` (request) | `high` \| `normal` (default) \| `low`. Maps to Temporal priority keys 1 / 3 / 5. |
-| `X-Timeout-Ms` (request) | Default `30000`, range 100 to 120000. Covers queue wait plus all retries. |
+| `X-Priority` (request) | `P0` \| `P1` (default) \| `P2`. Maps to Temporal priority keys 1 / 3 / 5. Aliases: high / normal / low. |
+| `X-User-Id` (request) | Fairness key: same-priority requests are interleaved across users so one user's burst can't hog a model |
+| `X-Timeout-Ms` (request) | Default `30000`, range 100 to 120000. Covers queue wait plus all retries. At the deadline, the in-flight model call is aborted and you get a 504. |
 | `Idempotency-Key` (request, optional) | A retry with the same key attaches to the existing execution instead of calling the model again. |
 | `X-Queue-Ms`, `X-Upstream-Ms`, `X-Attempts`, `X-Request-Id` (response) | Where the time went |
 
@@ -101,7 +103,7 @@ Everything except the mock speed has defaults; see the comments in `models.yaml`
 
 ## 5. Load test and find the saturation point
 
-k6 runs in Docker on the stack's network. It ramps the arrival rate with a priority mix of 20% high, 50% normal and 30% low.
+k6 runs in Docker on the stack's network. The ramp test (`make loadtest`, `make loadtest-quick`) ramps the arrival rate with a priority mix of 20% P0, 50% P1 and 30% P2. The scenario tests 1-4 are described in [OPERATIONS.md](OPERATIONS.md#load-tests).
 
 ```bash
 make loadtest-quick                                  # ~30s: 20s ramp to 120 rps + 10s hold (gpt-4o-mini)
@@ -114,8 +116,8 @@ Expected ceiling: `min(max_concurrency / latency, rpm / 60)`. For gpt-4o-mini (4
 Watch the Grafana dashboard as the ramp passes the ceiling:
 - Throughput flattens.
 - Queue wait and backlog climb.
-- Low priority times out (504) first, then normal. Nothing is rejected early.
-- High priority keeps succeeding.
+- P2 times out (504) first, then P1. Nothing is rejected early.
+- P0 keeps succeeding.
 - "Rate-limit violations" stays 0.
 
 ## 6. Break things
@@ -124,7 +126,7 @@ Watch the Grafana dashboard as the ramp passes the ceiling:
 # make claude-sonnet fail 80% of the time -> retries, then breaker opens (503)
 curl -s localhost:9000/admin/fault -d '{"model":"claude-sonnet","error_rate":0.8}'
 
-# make gpt-4o-mini 10x slower -> queue builds, low priority times out first
+# make gpt-4o-mini 10x slower -> queue builds, P2 times out first
 curl -s localhost:9000/admin/fault -d '{"model":"gpt-4o-mini","time_per_out_token_ms":40}'
 
 # kill a gateway pod or a worker mid-load

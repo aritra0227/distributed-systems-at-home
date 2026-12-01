@@ -31,12 +31,14 @@ const (
 	ErrUpstream5xx         = "Upstream5xx"
 	ErrUpstreamTimeout     = "UpstreamTimeout"
 	ErrUpstreamBadRequest  = "UpstreamBadRequest"
+	ErrDeadlineExceeded    = "DeadlineExceeded"
 )
 
 type ChatInput struct {
-	RequestID string          `json:"request_id"`
-	Model     string          `json:"model"`
-	Body      json.RawMessage `json:"body"` // the client's original OpenAI chat.completions request
+	RequestID      string          `json:"request_id"`
+	Model          string          `json:"model"`
+	Body           json.RawMessage `json:"body"`             // the client's original OpenAI chat.completions request
+	DeadlineUnixMs int64           `json:"deadline_unix_ms"` // absolute client deadline (arrival + X-Timeout-Ms)
 }
 
 type ChatOutput struct {
@@ -61,6 +63,10 @@ var (
 		Help:    "Time a task waited in the Temporal task queue before a worker started it (schedule-to-start).",
 		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30},
 	}, []string{"model"})
+	cancelledCalls = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "worker_cancelled_calls_total",
+		Help: "In-flight upstream calls aborted because the client deadline passed or the activity was cancelled.",
+	}, []string{"model"})
 	slotsBusy = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "worker_slots_busy",
 		Help: "Activity slots currently executing.",
@@ -83,12 +89,21 @@ func (a *Activities) ChatCompletion(ctx context.Context, in ChatInput) (*ChatOut
 	slotsBusy.WithLabelValues(a.Model.Name).Inc()
 	defer slotsBusy.WithLabelValues(a.Model.Name).Dec()
 
-	// Heartbeat in the background so a crashed worker is detected within HeartbeatTimeout,
-	// not after the full start_to_close timeout.
+	// Enforce the client's absolute deadline. The SDK's own context deadline is computed from the
+	// current attempt's schedule time, so on retries it could run past what the client asked for.
+	// When this context ends, the in-flight HTTP call to the model is aborted.
+	if in.DeadlineUnixMs > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.UnixMilli(in.DeadlineUnixMs))
+		defer cancel()
+	}
+
+	// Heartbeat in the background: a crashed worker is detected within HeartbeatTimeout, and a
+	// cancellation requested by the gateway is delivered on the heartbeat response (cancels ctx).
 	hbCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() {
-		t := time.NewTicker(2 * time.Second)
+		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for {
 			select {
@@ -105,6 +120,13 @@ func (a *Activities) ChatCompletion(ctx context.Context, in ChatInput) (*ChatOut
 	elapsed := time.Since(start)
 	upstreamLatency.WithLabelValues(a.Model.Name).Observe(elapsed.Seconds())
 	if err != nil {
+		if ctx.Err() != nil { // deadline passed or activity cancelled: the upstream call was aborted
+			cancelledCalls.WithLabelValues(a.Model.Name).Inc()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, temporal.NewNonRetryableApplicationError("client deadline exceeded", ErrDeadlineExceeded, ctx.Err())
+			}
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	return &ChatOutput{Response: resp, QueueMs: queue.Milliseconds(), UpstreamMs: elapsed.Milliseconds(), Attempt: info.Attempt}, nil
@@ -141,6 +163,10 @@ func (a *Activities) call(ctx context.Context, body json.RawMessage) (json.RawMe
 	}
 	res, err := a.HTTP.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			upstreamRequests.WithLabelValues(a.Model.Name, "cancelled").Inc()
+			return nil, ctx.Err()
+		}
 		upstreamRequests.WithLabelValues(a.Model.Name, "timeout").Inc()
 		return nil, temporal.NewApplicationError("upstream unreachable or timed out: "+err.Error(), ErrUpstreamTimeout)
 	}

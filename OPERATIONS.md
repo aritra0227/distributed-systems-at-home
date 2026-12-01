@@ -30,13 +30,15 @@ make smoke              # one request to every model -> expect 200s
 ```bash
 curl -s http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "X-Priority: high" \
+  -H "X-Priority: P0" \
+  -H "X-User-Id: alice" \
   -H "X-Timeout-Ms: 5000" \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
-- `X-Priority`: `high`, `normal` or `low`
-- `X-Timeout-Ms`: how long you are willing to wait
+- `X-Priority`: `P0` (most urgent), `P1` (default) or `P2`
+- `X-Timeout-Ms`: how long you are willing to wait. Give P2 work a long timeout.
+- `X-User-Id`: who is calling. Requests of the same priority are shared fairly between users.
 
 ## Add a mock model
 
@@ -66,13 +68,18 @@ Edit or delete its entry in `models.yaml`, then run `make deploy`.
 | Requests per minute | `limits.rpm` |
 | Number of workers | `workers.replicas` |
 
-## Load test
+## Load tests
 
 ```bash
-make loadtest-quick                          # 30 seconds, gpt-4o-mini
-make loadtest-quick MODEL=claude-sonnet      # another model
-make loadtest                                # longer: 3.5 minutes
+make lt-compare         # runs tests 1-3 back to back (~3 min) and prints the three tables
+make lt-1-baseline      # 1: everyone P1, same 5s timeout
+make lt-2-timeouts      # 2: everyone P1, timeouts 5s / 15s / 30s by class
+make lt-3-priority      # 3: P0+5s / P1+15s / P2+30s
+make lt-4-all-models    # 4: every model overloaded at once for 15s
+make loadtest-quick     # 30s ramp past the ceiling
 ```
+
+Tests 1-3 send identical traffic (80 req/s for 20s at gpt-4o-mini, whose ceiling is 50 req/s). Only the headers change. Results are saved in `loadtest/results/`.
 
 Watch the dashboard while it runs.
 

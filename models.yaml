@@ -18,6 +18,9 @@ models:
     limits:
       max_concurrency: 40       # in-flight calls across ALL workers -> split per replica
       rpm: 3000                 # -> task-queue rate limit (rpm/60 per second), enforced by Temporal server
+      # tokens_per_second: 5000  # NOT IMPLEMENTED: providers also limit token throughput (TPM/TPS).
+      #                          # We could factor it in by charging prompt + max_tokens against a
+      #                          # token bucket before dispatch. Left for later.
     timeouts:
       attempt_ms: 15000         # start_to_close for one upstream call
     retry:
@@ -43,4 +46,4 @@ models:
 
   # Optional safety valve (not set by default): cap the number of tasks queued ahead of a request.
   # Without it, every request is admitted and its deadline (X-Timeout-Ms) is the only limit.
-  #   queue: { max_backlog: { high: 400, normal: 200, low: 100 } }
+  #   queue: { max_backlog: { P0: 400, P1: 200, P2: 100 } }

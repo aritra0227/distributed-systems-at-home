@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -19,6 +20,9 @@ type Upstream struct {
 type Limits struct {
 	MaxConcurrency int `yaml:"max_concurrency"`
 	RPM            int `yaml:"rpm"`
+	// Not implemented yet: real providers also limit TOKENS per second/minute (TPM), not just requests.
+	// We could factor that in with e.g. `tokens_per_second`, charging each request
+	// (prompt tokens + max_tokens) against a token bucket before dispatch, and refunding unused output tokens.
 }
 
 // Queue.MaxBacklog is an OPTIONAL safety valve (priority name -> cap). Leave it unset to admit every
@@ -62,8 +66,27 @@ type Config struct {
 	Models map[string]*Model `yaml:"models"`
 }
 
-// Priority names map to Temporal priority keys (1 = highest, 5 = lowest, 3 = Temporal default).
-var PriorityKeys = map[string]int{"high": 1, "normal": 3, "low": 5}
+// Three priority classes map to Temporal priority keys (1 = highest, 5 = lowest, 3 = Temporal default).
+// high/normal/low are accepted as aliases.
+var PriorityKeys = map[string]int{"P0": 1, "P1": 3, "P2": 5}
+
+var priorityAliases = map[string]string{
+	"p0": "P0", "p1": "P1", "p2": "P2",
+	"high": "P0", "normal": "P1", "low": "P2",
+}
+
+// ParsePriority returns the canonical class (P0/P1/P2) and its Temporal priority key. Empty -> P1.
+func ParsePriority(v string) (string, int, bool) {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "" {
+		v = "p1"
+	}
+	name, ok := priorityAliases[v]
+	if !ok {
+		return "", 0, false
+	}
+	return name, PriorityKeys[name], true
+}
 
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)

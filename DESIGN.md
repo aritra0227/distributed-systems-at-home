@@ -20,7 +20,8 @@ With curl:
 ```bash
 curl -s http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "X-Priority: high" \
+  -H "X-Priority: P0" \
+  -H "X-User-Id: alice" \
   -H "X-Timeout-Ms: 5000" \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}'
 ```
@@ -32,12 +33,13 @@ client = OpenAI(base_url="http://localhost:8080/v1", api_key="local")
 client.chat.completions.create(
     model="gpt-4o-mini",
     messages=[{"role": "user", "content": "hi"}],
-    extra_headers={"X-Priority": "high", "X-Timeout-Ms": "5000"},
+    extra_headers={"X-Priority": "P0", "X-Timeout-Ms": "5000", "X-User-Id": "alice"},
 )
 ```
 
 - **Extensions are sent as headers**, so the request body stays spec-compliant:
-  - `X-Priority: high | normal | low`. Default `normal`.
+  - `X-Priority: P0 | P1 | P2` (P0 = most urgent). Default `P1`. `high`/`normal`/`low` are accepted as aliases.
+  - `X-User-Id`: the **fairness key**. Within one priority, Temporal interleaves tasks across users (weighted round-robin), so a burst from one user cannot monopolise a model. Default `anonymous`.
   - `X-Timeout-Ms`. Default `30000`, max `120000`.
 - **Response headers:** `X-Request-Id`, `X-Queue-Ms`, `X-Upstream-Ms`.
 - **Errors** use the OpenAI error shape `{"error": {"message", "type", "code"}}`:
@@ -104,8 +106,9 @@ models:
 | model name | Task queue `model-<name>` | One per model |
 | `limits.rpm` | Task-queue activities-per-second limit = `rpm / 60` | **Global.** The server enforces it across all workers of the model. |
 | `limits.max_concurrency` | Max concurrent activity slots per worker = `max_concurrency / replicas` | Per replica. Temporal has no queue-wide concurrency cap, so we split it. If a replica dies, capacity drops; it never goes over the limit. |
-| `X-Priority` | Priority key: high=1, normal=3 (Temporal's default), low=5 | Per request |
-| `X-Timeout-Ms` | `schedule_to_close_timeout` | Per request. Covers queue wait plus all attempts. |
+| `X-Priority` | Priority key: P0=1, P1=3 (Temporal's default), P2=5 | Per request |
+| `X-User-Id` | Fairness key (needs `matching.enableFairness` on the server, set in docker-compose.yml) | Per request |
+| `X-Timeout-Ms` | Absolute deadline = arrival time + timeout. Becomes `schedule_to_close_timeout` and is also passed to the activity, which aborts the in-flight model call when it passes. | Per request. Covers queue wait plus all attempts. |
 | `timeouts.attempt_ms` | `start_to_close_timeout` | Per attempt |
 | `retry.max_attempts` | `RetryPolicy` | Per request |
 
@@ -168,7 +171,7 @@ flowchart LR
 | **Gateway** (x3) | Validates requests, starts one **Standalone Activity** per request, waits for its result | Stateless and never calls models itself, so it scales independently of model capacity. Uses the request ID as the activity ID. Many concurrent result waits share a single gRPC connection to Temporal. |
 | **Admission** (in gateway) | Every valid request is admitted. Its deadline is the only limit. | There is **no queue cap by default**. As long as a request can still finish within `X-Timeout-Ms`, it gets its chance at inference. Temporal enforces the deadline: a task whose `schedule_to_close` passes while it is queued is dropped by the server and never reaches a worker, so no inference is wasted on it. A background poller still reads **backlog per priority key** (`DescribeTaskQueue` with `report_stats`) every second. That feeds the dashboard and an **optional** `max_backlog` safety cap, which protects Temporal storage from unbounded growth. |
 | **Temporal server** | Holds the per-model queues, dispatches by priority, enforces the rate limit, applies timeouts and retries, persists every request | A task that waits past its `schedule_to_close` deadline times out on the server and never reaches a worker. The Web UI shows every request, its attempts and its errors. |
-| **Model workers** (per model) | The only callers of their model | Poll `model-<name>` with a fixed number of activity slots. The activity calls the upstream and **heartbeats every 2 s from a background task**, so a crashed worker is detected in about 5 s. It returns `{completion, queue_ms, upstream_ms}`, where `queue_ms = started_time - scheduled_time` from the activity info. |
+| **Model workers** (per model) | The only callers of their model | Poll `model-<name>` with a fixed number of activity slots. The activity calls the upstream and **heartbeats every 1 s from a background task**, so a crashed worker is detected in about 3 s and a cancellation from the gateway arrives within about 1–2 s. The activity's context ends at the client's absolute deadline (passed in the input), which **aborts the in-flight HTTP call to the model**. It returns `{completion, queue_ms, upstream_ms}`, where `queue_ms = started_time - scheduled_time` from the activity info. |
 | **Upstream adapters** (in worker) | Translate to each provider's API | `openai` is a passthrough, since Fireworks and Gemini also expose OpenAI-compatible APIs. `anthropic` translates between chat.completions and Messages. 429 → retryable error with `next_retry_delay = Retry-After`. 5xx/timeout → retryable. 4xx → non-retryable. |
 | **mock-llm** | Fake endpoints for every model in `models.yaml`: `/openai/v1/chat/completions` and `/anthropic/v1/messages` | Sleeps `time_per_out_token_ms × output tokens` (output = prompt tokens, capped by `max_tokens`), has an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` changes error rate or speed at runtime. |
 | **Prometheus + Grafana** | Metrics and dashboards | Section 6. Logs are structured JSON with `request_id` in both gateway and worker. |
@@ -192,7 +195,7 @@ sequenceDiagram
     participant U as Upstream model X
 
     C->>G: POST /v1/chat/completions (X-Priority, X-Timeout-Ms)
-    G->>G: model in registry? map priority to key 1/3/5
+    G->>G: model in registry? deadline = arrival + timeout, priority P0/P1/P2 to key 1/3/5, fairness key = X-User-Id
     alt optional max_backlog cap set and exceeded (off by default)
         G-->>C: 429 queue_full + Retry-After
     else admitted (default: always)
@@ -210,9 +213,10 @@ sequenceDiagram
         else 429 / 5xx / attempt timeout, budget remains
             W->>T: fail attempt (next_retry_delay = Retry-After if given)
             T->>T: reschedule the same task on model-X
-        else schedule_to_close reached (queued too long or out of retries)
-            T-->>G: timeout
-            G-->>C: 504 deadline_exceeded
+        else deadline reached (queued too long, slow model, or out of retries)
+            W->>U: abort in-flight call (activity context deadline)
+            G->>T: cancel activity (removes it if still queued)
+            G-->>C: 504 deadline_exceeded at the deadline
         end
     end
 ```
@@ -220,8 +224,9 @@ sequenceDiagram
 **What priority means:**
 - Priority decides which task is dispatched to the next free worker slot.
 - It never preempts a call already in flight.
-- Under overload, every request still gets its chance. High-priority tasks are dispatched first, so high-priority queue wait stays flat until the model is saturated by high-priority traffic alone.
-- Low priority waits behind everything else. If its deadline passes while it is queued, Temporal drops it (504) before any inference is done. Under sustained overload, low priority starves; that is the intended trade-off.
+- Under overload, every request still gets its chance. P0 tasks are dispatched first, so P0 queue wait stays flat until the model is saturated by P0 traffic alone.
+- Within one priority, the **fairness key** (`X-User-Id`) interleaves users, so one user's burst cannot starve other users of the same priority.
+- P2 waits behind everything else. If its deadline passes while it is queued, Temporal drops it (504) before any inference is done. **Lower-priority work should therefore be sent with a longer timeout**: it then rides out bursts and completes once higher-priority traffic subsides. The load tests in section 5 demonstrate this.
 
 ---
 
@@ -238,8 +243,8 @@ A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 
 Load tests ramp past that ceiling. Expected behavior beyond it:
 - Throughput flattens at the ceiling.
 - Backlog and queue wait rise.
-- Low priority starts timing out (504) first, then normal priority. Nothing is rejected early.
-- High-priority p99 holds.
+- P2 starts timing out (504) first, then P1. Nothing is rejected early.
+- P0 p99 holds.
 
 Adding workers past the ceiling does not help. A separate test pushes total load across all models to find the Temporal server's own saturation point.
 
@@ -274,7 +279,7 @@ The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by prior
 | Failure | Detected by | Behavior | Recovery |
 |---|---|---|---|
 | **Gateway pod dies** | nginx `max_fails`, Docker healthcheck | Its waiting clients get 502 and retry; other pods keep serving. Its activities still finish and their results are stored in Temporal. If the client sends an `Idempotency-Key`, it is used as the activity ID, so a retry picks up the existing result instead of calling the model a second time. | Docker restarts the pod; nginx re-adds it. |
-| **Worker dies mid-call** | Heartbeat timeout (~5 s) | Temporal retries the attempt on another worker if time remains. Delivery is **at-least-once**: the model may be called twice, the trade-off for not losing requests. | Remaining replicas continue under the limit. Docker restarts the worker. |
+| **Worker dies mid-call** | Heartbeat timeout (~3 s) | Temporal retries the attempt on another worker if time remains. Delivery is **at-least-once**: the model may be called twice, the trade-off for not losing requests. | Remaining replicas continue under the limit. Docker restarts the worker. |
 | **Model returns 429** | Activity error | Retried after `Retry-After` via `next_retry_delay`, within the request's deadline | Automatic |
 | **Model returns 5xx / times out** | Activity error, `start_to_close` | Exponential-backoff retries within `schedule_to_close`. 4xx is non-retryable and fails fast. | Automatic |
 | **Model fully down** | Each gateway pod tracks the failure rate of results per model | A local circuit breaker per pod returns 503 fast instead of queueing doomed work | Half-open probe after cooldown |

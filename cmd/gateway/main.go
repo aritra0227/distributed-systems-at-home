@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -66,6 +65,9 @@ var (
 	}, []string{"model", "priority_key"})
 	backlogAge = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "gateway_task_queue_backlog_age_seconds", Help: "Age of the oldest task in the backlog.",
+	}, []string{"model"})
+	cancelledTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "gateway_cancelled_total", Help: "Activities the gateway cancelled because the deadline passed or the client disconnected.",
 	}, []string{"model"})
 	breakerOpen = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "gateway_breaker_open", Help: "1 if this pod's circuit breaker for the model is open.",
@@ -171,13 +173,9 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prio := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Priority")))
-	if prio == "" {
-		prio = "normal"
-	}
-	key, ok := config.PriorityKeys[prio]
+	prio, key, ok := config.ParsePriority(r.Header.Get("X-Priority"))
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_priority", "X-Priority must be high, normal or low")
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "invalid_priority", "X-Priority must be P0, P1 or P2 (aliases: high, normal, low)")
 		return
 	}
 	timeout := defaultTimeout
@@ -188,6 +186,19 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		timeout = min(max(time.Duration(ms)*time.Millisecond, minTimeout), maxTimeout)
+	}
+	// The deadline is absolute and anchored to when the request ARRIVED, so queue wait, retries and
+	// gateway overhead all count against the client's timeout.
+	deadline := start.Add(timeout)
+
+	// Fairness key: requests of the same priority are interleaved across users (weighted round-robin
+	// inside Temporal), so one user's burst cannot monopolise a model.
+	user := r.Header.Get("X-User-Id")
+	if user == "" {
+		user = "anonymous"
+	}
+	if len(user) > 64 { // Temporal limit for fairness keys
+		user = user[:64]
 	}
 
 	code := http.StatusOK
@@ -216,13 +227,19 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		code = http.StatusGatewayTimeout
+		writeErr(w, code, "server_error", "deadline_exceeded", "request did not complete within X-Timeout-Ms")
+		return
+	}
 	attempt := time.Duration(m.Timeouts.AttemptMs) * time.Millisecond
 	opts := client.StartActivityOptions{
 		ID:                     "chat-" + newID(),
 		TaskQueue:              config.TaskQueue(m.Name),
-		ScheduleToCloseTimeout: timeout,               // whole budget: queue wait + all attempts
-		StartToCloseTimeout:    min(attempt, timeout), // one upstream call
-		HeartbeatTimeout:       5 * time.Second,       // detect crashed workers quickly
+		ScheduleToCloseTimeout: remaining,               // whole budget: queue wait + all attempts
+		StartToCloseTimeout:    min(attempt, remaining), // one upstream call
+		HeartbeatTimeout:       3 * time.Second,         // detect crashed workers + deliver cancellation quickly
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:        200 * time.Millisecond,
 			BackoffCoefficient:     2,
@@ -230,8 +247,8 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 			MaximumAttempts:        m.Retry.MaxAttempts,
 			NonRetryableErrorTypes: []string{llm.ErrUpstreamBadRequest},
 		},
-		Priority: temporal.Priority{PriorityKey: key},
-		Summary:  m.Name + " " + prio,
+		Priority: temporal.Priority{PriorityKey: key, FairnessKey: user},
+		Summary:  m.Name + " " + prio + " " + user,
 	}
 	if idem := r.Header.Get("Idempotency-Key"); idem != "" {
 		// A retry with the same key attaches to the existing activity instead of calling the model again.
@@ -242,11 +259,18 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 	inflight.WithLabelValues(m.Name).Inc()
 	defer inflight.WithLabelValues(m.Name).Dec()
 
-	ctx, cancel := context.WithTimeout(r.Context(), timeout+2*time.Second)
+	// Wait no longer than the client's deadline. Temporal normally reports the timeout itself at the
+	// same moment; this context is the backstop, and also fires if the client disconnects.
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
-	handle, err := g.tc.ExecuteActivity(ctx, opts, llm.ActivityName, llm.ChatInput{RequestID: reqID, Model: m.Name, Body: body})
+	handle, err := g.tc.ExecuteActivity(ctx, opts, llm.ActivityName, llm.ChatInput{
+		RequestID: reqID, Model: m.Name, Body: body, DeadlineUnixMs: deadline.UnixMilli(),
+	})
 	if err != nil {
 		code = http.StatusServiceUnavailable
+		if ctx.Err() != nil {
+			code = http.StatusGatewayTimeout
+		}
 		g.log.Error("start activity failed", "request_id", reqID, "model", m.Name, "err", err)
 		writeErr(w, code, "server_error", "scheduler_unavailable", "could not schedule request")
 		return
@@ -254,8 +278,28 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 
 	var out llm.ChatOutput
 	if err := handle.Get(ctx, &out); err != nil {
+		// Our deadline propagates to the Temporal server over gRPC, which can answer "deadline exceeded"
+		// a moment BEFORE our own timer fires, so judge expiry by the clock, not only by ctx.Err().
+		expired := ctx.Err() != nil || time.Until(deadline) < 50*time.Millisecond
+		if expired {
+			// Deadline passed or client went away: cancel the activity so a queued task is removed and an
+			// in-flight upstream call is aborted (delivered to the worker on its next heartbeat).
+			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if cerr := handle.Cancel(cctx, client.CancelActivityOptions{Reason: "deadline exceeded or client disconnected"}); cerr == nil {
+				cancelledTotal.WithLabelValues(m.Name).Inc()
+			}
+			ccancel()
+		}
 		var errType, msg string
 		code, errType, msg = classify(err)
+		// When our context ends, the gRPC long-poll fails with a transport error (RST_STREAM CANCEL)
+		// rather than a typed timeout, so decide from the context's state instead of the error value.
+		switch {
+		case r.Context().Err() != nil:
+			code, errType, msg = 499, "client_closed", "client closed request"
+		case expired:
+			code, errType, msg = http.StatusGatewayTimeout, "deadline_exceeded", "request did not complete within X-Timeout-Ms"
+		}
 		if code == http.StatusBadGateway {
 			br.record(false)
 		}
@@ -280,7 +324,8 @@ func classify(err error) (int, string, string) {
 	var te *temporal.TimeoutError
 	var ae *temporal.ApplicationError
 	switch {
-	case errors.As(err, &te), errors.Is(err, context.DeadlineExceeded):
+	case errors.As(err, &te), errors.Is(err, context.DeadlineExceeded),
+		errors.As(err, &ae) && ae.Type() == llm.ErrDeadlineExceeded:
 		return http.StatusGatewayTimeout, "deadline_exceeded", "request did not complete within X-Timeout-Ms"
 	case errors.Is(err, context.Canceled):
 		return 499, "client_closed", "client closed request"

@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker-compose.yml -f docker-compose.workers.yml
 
-.PHONY: compose up deploy down logs ps smoke build loadtest loadtest-quick
+.PHONY: compose up deploy down logs ps smoke build loadtest loadtest-quick lt-1-baseline lt-2-timeouts lt-3-priority lt-compare lt-4-all-models
 
 compose:            ## regenerate per-model worker services from models.yaml
 	go run ./cmd/gencompose
@@ -43,3 +43,29 @@ loadtest:           ## ramp past a model's ceiling: make loadtest MODEL=gpt-4o-m
 
 loadtest-quick:     ## ~30s total: 20s ramp to MAX_RPS (default 120) + 10s hold
 	$(MAKE) loadtest DURATION=20s HOLD=10s MAX_RPS=$(or $(MAX_RPS),120)
+
+# ---- scenario load tests (results also saved to loadtest/results/) ----
+K6 = docker run --rm -i --network mercor_default -v $(CURDIR)/loadtest:/scripts grafana/k6:latest run --quiet
+LT_ARGS = -e MODEL=$(or $(MODEL),gpt-4o-mini) -e RATE=$(or $(RATE),80) -e DURATION=$(or $(DURATION),20s)
+
+lt-1-baseline:      ## one model, everyone P1 with the same 5s timeout
+	@mkdir -p loadtest/results
+	@$(K6) -e MODE=baseline $(LT_ARGS) /scripts/priority-timeouts.js
+
+lt-2-timeouts:      ## same traffic, same priority, timeouts differ by class (5s/15s/30s)
+	@mkdir -p loadtest/results
+	@$(K6) -e MODE=timeouts $(LT_ARGS) /scripts/priority-timeouts.js
+
+lt-3-priority:      ## same traffic, P0/5s, P1/15s, P2/30s
+	@mkdir -p loadtest/results
+	@$(K6) -e MODE=priority $(LT_ARGS) /scripts/priority-timeouts.js
+
+lt-compare:         ## run tests 1-3 back to back and print the three result tables
+	@$(MAKE) --no-print-directory lt-1-baseline && sleep 3
+	@$(MAKE) --no-print-directory lt-2-timeouts && sleep 3
+	@$(MAKE) --no-print-directory lt-3-priority
+	@cat loadtest/results/baseline.txt loadtest/results/timeouts.txt loadtest/results/priority.txt
+
+lt-4-all-models:    ## every model at ~1.5x capacity at once (default 15s)
+	@mkdir -p loadtest/results
+	@$(K6) -e DURATION=$(or $(DURATION),15s) /scripts/all-models.js
