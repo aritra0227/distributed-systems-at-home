@@ -45,6 +45,7 @@ make down     # stop (make down ARGS=-v also wipes Temporal state)
 |---|---|
 | Gateway (via nginx) | http://localhost:8080 |
 | Temporal Web UI: every request, its attempts and errors | http://localhost:8233 |
+| **Grafana: "LLM Gateway" dashboard**, no login | http://localhost:3000 |
 | Prometheus | http://localhost:9090 |
 | mock-llm (fault injection) | http://localhost:9000 |
 
@@ -89,7 +90,25 @@ client.chat.completions.create(model="claude-sonnet", messages=[{"role": "user",
 
 The gateway, workers and mock all read the same file, a worker service is generated for the model, and Prometheus discovers it automatically.
 
-## 5. Break things
+## 5. Load test and find the saturation point
+
+k6 runs in Docker on the stack's network. It ramps the arrival rate with a priority mix of 20% high, 50% normal and 30% low.
+
+```bash
+make loadtest                                        # gpt-4o-mini, ramp to 150 rps over 3m
+make loadtest MODEL=claude-sonnet MAX_RPS=60 DURATION=2m CHARS=200 TIMEOUT_MS=10000
+```
+
+Expected ceiling: `min(max_concurrency / latency, rpm / 60)`. For gpt-4o-mini with 300-char messages that is min(40 / 0.3 s, 50) = **50 rps**.
+
+Watch the Grafana dashboard as the ramp passes the ceiling:
+- Throughput flattens.
+- Queue wait and backlog climb.
+- Low priority is shed (429) first, then normal.
+- High priority keeps succeeding.
+- "Rate-limit violations" stays 0.
+
+## 6. Break things
 
 ```bash
 # make claude-sonnet fail 80% of the time -> retries, then breaker opens (503)

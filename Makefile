@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker-compose.yml -f docker-compose.workers.yml
 
-.PHONY: compose up down logs ps smoke build
+.PHONY: compose up down logs ps smoke build loadtest
 
 compose:            ## regenerate per-model worker services from models.yaml
 	go run ./cmd/gencompose
@@ -26,3 +26,9 @@ smoke:              ## one request per model and priority
 	    -H 'Content-Type: application/json' -H 'X-Priority: high' -H 'X-Timeout-Ms: 10000' \
 	    -d "{\"model\":\"$$m\",\"messages\":[{\"role\":\"user\",\"content\":\"hello from the smoke test\"}]}"; \
 	done
+
+loadtest:           ## ramp past a model's ceiling: make loadtest MODEL=gpt-4o-mini MAX_RPS=150 DURATION=3m
+	docker run --rm -i --network mercor_default \
+	  -e MODEL=$(or $(MODEL),gpt-4o-mini) -e MAX_RPS=$(or $(MAX_RPS),150) -e DURATION=$(or $(DURATION),3m) \
+	  -e CHARS=$(or $(CHARS),300) -e TIMEOUT_MS=$(or $(TIMEOUT_MS),5000) \
+	  grafana/k6:latest run --summary-trend-stats="p(50),p(95),p(99),max" - < loadtest/ramp.js

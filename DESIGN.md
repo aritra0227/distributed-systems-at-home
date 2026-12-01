@@ -7,7 +7,7 @@ Everything runs locally under Docker Compose:
 | Piece | Local setup |
 |---|---|
 | Queues, scheduling, retries, durability | The Temporal dev server (`temporal server start-dev`). It runs the same server code and the same SDK APIs as a production Temporal cluster or Temporal Cloud. |
-| Upstream models | A **mock-llm** container that simulates each model's latency and enforces each model's limits. Load tests stay deterministic and free, and we can see right away if the gateway ever goes over a limit. |
+| Upstream models | A **mock-llm** container with fake model endpoints; no real provider is called. Latency = `ms_per_char × message length`: small models have a small multiplier, large models a large one. It enforces each model's concurrency limit. Load tests stay deterministic and free, and we can see right away if the gateway ever goes over a limit. |
 
 ---
 
@@ -64,22 +64,22 @@ models:
   gpt-4o-mini:
     upstream:
       type: openai              # OpenAI-compatible passthrough (OpenAI, Fireworks, Gemini compat, vLLM)
-      base_url: http://mock-llm:9000/v1
+      base_url: http://mock-llm:9000/openai
       model: gpt-4o-mini
       api_key_env: OPENAI_API_KEY
     limits:
       max_concurrency: 40       # in-flight calls across ALL workers -> 20 activity slots per replica
       rpm: 3000                 # -> task-queue rate limit of 50/s, enforced by the Temporal server
     queue:
-      max_backlog: { high: 400, normal: 200, low: 100 }  # admit priority p only while backlog < cap[p]
+      max_backlog: { high: 400, normal: 200, low: 100 }  # admit only while tasks queued ahead of you < cap[p]
     timeouts:
       attempt_ms: 15000         # start_to_close: one upstream call
     retry:
       max_attempts: 3
     workers:
       replicas: 2
-    mock:                       # read only by mock-llm
-      latency_ms: { p50: 600, p99: 2000 }
+    mock:                       # mock-llm sleeps ms_per_char x total message characters
+      ms_per_char: 1            # small model -> fast
       error_rate: 0.01
 
   claude-sonnet:
@@ -87,14 +87,14 @@ models:
     limits:   { max_concurrency: 20, rpm: 1000 }
     queue:    { max_backlog: { high: 200, normal: 100, low: 50 } }
     workers:  { replicas: 2 }
-    mock:     { latency_ms: { p50: 1500, p99: 5000 }, error_rate: 0.02 }
+    mock:     { ms_per_char: 5, error_rate: 0.02 }    # large model -> slow
 
   llama-70b:
-    upstream: { type: openai, base_url: http://mock-llm:9000/v1, model: llama-70b, api_key_env: FIREWORKS_API_KEY }
+    upstream: { type: openai, base_url: http://mock-llm:9000/openai, model: llama-70b, api_key_env: FIREWORKS_API_KEY }
     limits:   { max_concurrency: 8, rpm: 600 }
     queue:    { max_backlog: { high: 100, normal: 50, low: 20 } }
     workers:  { replicas: 1 }
-    mock:     { latency_ms: { p50: 900, p99: 3000 }, error_rate: 0.01 }
+    mock:     { ms_per_char: 3, error_rate: 0.01 }    # mid-size model
 ```
 
 **How the config maps onto Temporal:**
@@ -166,11 +166,11 @@ flowchart LR
 |---|---|---|
 | **nginx** | Load-balances clients across gateway pods | Round-robin. `max_fails` removes dead pods from rotation. |
 | **Gateway** (x3) | Validates requests, applies admission control, starts one **Standalone Activity** per request, waits for its result | Stateless and never calls models itself, so it scales independently of model capacity. Uses the request ID as the activity ID. Many concurrent result waits share a single gRPC connection to Temporal. |
-| **Admission** (in gateway) | Fails fast instead of failing late | A background poller calls `DescribeTaskQueue` with stats each second, per model, and caches the approximate backlog count and age. A request is admitted only while `backlog < max_backlog[priority]`. Low priority has the smallest cap, so it is shed first. The count is approximate, which is fine for shedding. |
+| **Admission** (in gateway) | Fails fast instead of failing late | A background poller calls `DescribeTaskQueue` with `report_stats` each second, per model, and caches **backlog per priority key** (`stats_by_priority_key`). A request is admitted only while the number of tasks queued *ahead of it* (same or higher priority) is under `max_backlog[priority]`. A burst of low-priority traffic therefore never sheds high-priority requests. Low priority has the smallest cap, so it is shed first. The counts are approximate and up to 1 s stale, which is fine for shedding. |
 | **Temporal server** | Holds the per-model queues, dispatches by priority, enforces the rate limit, applies timeouts and retries, persists every request | A task that waits past its `schedule_to_close` deadline times out on the server and never reaches a worker. The Web UI shows every request, its attempts and its errors. |
 | **Model workers** (per model) | The only callers of their model | Poll `model-<name>` with a fixed number of activity slots. The activity calls the upstream and **heartbeats every 2 s from a background task**, so a crashed worker is detected in about 5 s. It returns `{completion, queue_ms, upstream_ms}`, where `queue_ms = started_time - scheduled_time` from the activity info. |
 | **Upstream adapters** (in worker) | Translate to each provider's API | `openai` is a passthrough, since Fireworks and Gemini also expose OpenAI-compatible APIs. `anthropic` translates between chat.completions and Messages. 429 → retryable error with `next_retry_delay = Retry-After`. 5xx/timeout → retryable. 4xx → non-retryable. |
-| **mock-llm** | Simulates every model from `models.yaml` | Log-normal latency, an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` injects faults. |
+| **mock-llm** | Fake endpoints for every model in `models.yaml`: `/openai/v1/chat/completions` and `/anthropic/v1/messages` | Sleeps `ms_per_char × message characters`, has an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` changes error rate or speed at runtime. |
 | **Prometheus + Grafana** | Metrics and dashboards | Section 6. Logs are structured JSON with `request_id` in both gateway and worker. |
 
 **Why Temporal instead of a hand-rolled queue:**
@@ -193,7 +193,7 @@ sequenceDiagram
 
     C->>G: POST /v1/chat/completions (X-Priority, X-Timeout-Ms)
     G->>G: model in registry? map priority to key 1/3/5
-    alt cached backlog of model-X over cap for this priority
+    alt tasks queued ahead (same or higher priority) over cap
         G-->>C: 429 queue_full + Retry-After
     else admitted
         G->>T: start standalone activity (id = request_id, task queue model-X, priority key, schedule_to_close = timeout)
@@ -233,7 +233,7 @@ sequenceDiagram
 | Workers (per model) | `workers.replicas`, **up to the model's limit** | The model's own ceiling is reached |
 | Temporal dev server | Single process with SQLite | Persistence write throughput runs out. **Likely the first shared bottleneck** at high total RPS across all models. |
 
-A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 60)`. For example, `gpt-4o-mini` gives min(40 / 0.6 s, 50) = **50 rps**, so the rate limit binds first.
+A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 60)`. Mock latency is `ms_per_char × chars`. For `gpt-4o-mini` with 300-character messages, latency is 0.3 s, giving min(40 / 0.3 s, 3000 / 60) = min(133, 50) = **50 rps**. The rpm limit binds first.
 
 Load tests ramp past that ceiling. Expected behavior beyond it:
 - Throughput flattens at the ceiling.
@@ -249,12 +249,13 @@ Adding workers past the ceiling does not help. A separate test pushes total load
 
 | Where | Metric | Why |
 |---|---|---|
-| Gateway | `requests_total{model, priority, status}`, `e2e_latency_seconds` histogram, `queue_wait_seconds` histogram, `shed_total{model, priority}` | RED metrics (rate, errors, duration) plus the main saturation signal (queue wait) |
-| Gateway (backlog poller) | `task_queue_backlog{model}`, `task_queue_backlog_age_seconds{model}` | Shows backlog building up before latency degrades |
-| Worker (Temporal SDK) | `temporal_activity_schedule_to_start_latency` (queue wait), `temporal_worker_task_slots_available` (**utilization**), `temporal_activity_execution_failed` | Shows when a model is saturated and how often it fails |
-| Worker (ours) | `upstream_latency_seconds{model}`, `upstream_errors_total{model, code}` | Separates model slowness from queueing |
-| Temporal server | `--metrics-port` scrape: persistence latency, request rate | Shows when the shared server is saturated |
-| mock-llm | `limit_exceeded_429_total{model}` | Should always be 0. This proves we respect rate limits. |
+| Gateway | `gateway_requests_total{model, priority, code}`, `gateway_request_duration_seconds` histogram, `gateway_queue_wait_seconds` histogram, `gateway_shed_total{model, priority}`, `gateway_inflight`, `gateway_breaker_open` | RED metrics (rate, errors, duration) plus the main saturation signal (queue wait) |
+| Gateway (backlog poller) | `gateway_task_queue_backlog{model, priority_key}`, `gateway_task_queue_backlog_age_seconds{model}` | Shows backlog building up before latency degrades |
+| Worker | `worker_slots_busy / worker_slots_total` (**utilization**), `worker_queue_wait_seconds` (schedule-to-start), `worker_upstream_latency_seconds`, `worker_upstream_requests_total{model, code}` | Shows when a model is saturated, and separates model slowness from queueing |
+| Temporal server | `--metrics-port` scrape: `persistence_latency`, `service_latency`, `approximate_backlog_count` | Shows when the shared server is saturated |
+| mock-llm | `mock_limit_exceeded_total{model}`, `mock_inflight{model}` | `mock_limit_exceeded_total` should always be 0. This proves we respect rate limits. |
+
+Prometheus finds every container labelled `prometheus.scrape=true` through Docker service discovery, so new models and replicas are scraped with no config change. The Grafana dashboard **LLM Gateway** is provisioned automatically at http://localhost:3000.
 | Temporal Web UI | Per-request history: attempts, errors, timings | Debugging individual requests |
 
 The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by priority, backlog, slot utilization) and one row for the Temporal server.
