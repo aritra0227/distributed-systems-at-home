@@ -1,0 +1,116 @@
+# Distributed Systems at Home: LLM Inference Gateway
+
+An OpenAI-compatible gateway in front of several LLMs. Each request carries a **priority** and a **timeout**. Each model has its own rate limits, its own **Temporal task queue** and its own **worker pool**, all defined in [`models.yaml`](models.yaml).
+
+- Design, diagrams and fault tolerance: [DESIGN.md](DESIGN.md)
+- Planned batch API: [BATCH_P2.md](BATCH_P2.md)
+
+```
+client ──> nginx ──> gateway x3 ──(Standalone Activity, priority + deadline)──> Temporal task queue per model
+                                                                                   │
+                         mock model endpoints <── per-model worker pools <─────────┘
+```
+
+All model endpoints are **mocks** (`mock-llm`). No real provider is ever called. A mock sleeps `ms_per_char × message length`, so small models answer fast and large models answer slowly. It also enforces each model's concurrency limit, returning 429 above it.
+
+---
+
+## 1. Prerequisites (macOS)
+
+Everything runs in Docker. Go is only needed to generate the per-model worker services.
+
+```bash
+brew install go colima docker docker-compose docker-buildx temporal
+
+# Let the docker CLI find the compose/buildx plugins installed by Homebrew
+mkdir -p ~/.docker
+echo '{"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]}' > ~/.docker/config.json
+
+# Start a Docker runtime: Colima, or Docker Desktop if you already have it
+colima start --cpu 6 --memory 8 --disk 40
+```
+
+`temporal` (the CLI) is optional. It is handy for inspecting activities, e.g. `temporal activity list`.
+
+## 2. Run it
+
+```bash
+make up       # generates docker-compose.workers.yml from models.yaml, builds, starts everything
+make smoke    # one request per model
+make ps       # container status
+make down     # stop (make down ARGS=-v also wipes Temporal state)
+```
+
+| What | URL |
+|---|---|
+| Gateway (via nginx) | http://localhost:8080 |
+| Temporal Web UI: every request, its attempts and errors | http://localhost:8233 |
+| Prometheus | http://localhost:9090 |
+| mock-llm (fault injection) | http://localhost:9000 |
+
+## 3. Send requests
+
+```bash
+curl -s http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Priority: high" \
+  -H "X-Timeout-Ms: 5000" \
+  -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}'
+
+curl -s http://localhost:8080/v1/models
+```
+
+The official OpenAI SDK works too:
+
+```python
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="local")
+client.chat.completions.create(model="claude-sonnet", messages=[{"role": "user", "content": "hi"}],
+                               extra_headers={"X-Priority": "low", "X-Timeout-Ms": "3000"})
+```
+
+| Header | Values |
+|---|---|
+| `X-Priority` (request) | `high` \| `normal` (default) \| `low`. Maps to Temporal priority keys 1 / 3 / 5. |
+| `X-Timeout-Ms` (request) | Default `30000`, range 100 to 120000. Covers queue wait plus all retries. |
+| `Idempotency-Key` (request, optional) | A retry with the same key attaches to the existing execution instead of calling the model again. |
+| `X-Queue-Ms`, `X-Upstream-Ms`, `X-Attempts`, `X-Request-Id` (response) | Where the time went |
+
+| Status | Meaning |
+|---|---|
+| 429 `queue_full` | Shed: too many tasks queued ahead of you at your priority |
+| 503 `model_unavailable` | Circuit breaker open |
+| 504 `deadline_exceeded` | Timeout hit |
+| 502 `upstream_error` | Retries exhausted |
+
+## 4. Add a model
+
+1. Add an entry to `models.yaml`: upstream, `limits` (concurrency, rpm), backlog caps, worker replicas, mock speed.
+2. Run `make up`.
+
+The gateway, workers and mock all read the same file, a worker service is generated for the model, and Prometheus discovers it automatically.
+
+## 5. Break things
+
+```bash
+# make claude-sonnet fail 80% of the time -> retries, then breaker opens (503)
+curl -s localhost:9000/admin/fault -d '{"model":"claude-sonnet","error_rate":0.8}'
+
+# make gpt-4o-mini 10x slower -> queue builds, low priority gets shed (429)
+curl -s localhost:9000/admin/fault -d '{"model":"gpt-4o-mini","ms_per_char":10}'
+
+# kill a gateway pod or a worker mid-load
+docker kill mercor-gateway-2
+docker kill mercor-worker-gpt-4o-mini-1
+```
+
+## Layout
+
+```
+cmd/gateway      HTTP API, admission control, starts Standalone Activities, circuit breaker
+cmd/worker       one process = one model; polls model-<name> task queue with N slots
+cmd/mockllm      fake OpenAI + Anthropic endpoints with per-model latency and limits
+cmd/gencompose   renders docker-compose.workers.yml from models.yaml
+internal/llm     the ChatCompletion activity + provider adapters (openai passthrough, anthropic)
+internal/config  models.yaml loader
+deploy/          nginx and prometheus config
+```

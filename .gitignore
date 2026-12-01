@@ -1,0 +1,9 @@
+# interview prompt: kept local only
+assignment.md
+
+# build output / local env
+/bin/
+*.exe
+.env
+.DS_Store
+loadtest/results/

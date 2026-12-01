@@ -1,0 +1,288 @@
+# LLM Inference Gateway: Design
+
+One OpenAI-compatible endpoint in front of many models. It serves synchronous `POST /v1/chat/completions` requests, each with its own priority and timeout. Each model has its own rate limits, its own **Temporal task queue** and its own **worker pool**, and all of it comes from config.
+
+Everything runs locally under Docker Compose:
+
+| Piece | Local setup |
+|---|---|
+| Queues, scheduling, retries, durability | The Temporal dev server (`temporal server start-dev`). It runs the same server code and the same SDK APIs as a production Temporal cluster or Temporal Cloud. |
+| Upstream models | A **mock-llm** container that simulates each model's latency and enforces each model's limits. Load tests stay deterministic and free, and we can see right away if the gateway ever goes over a limit. |
+
+---
+
+## 1. API
+
+**`POST /v1/chat/completions`** follows the OpenAI Chat Completions request and response format. It is plain HTTP plus JSON, so any client works.
+
+With curl:
+
+```bash
+curl -s http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Priority: high" \
+  -H "X-Timeout-Ms: 5000" \
+  -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+With the official OpenAI SDK, unchanged except for `base_url`:
+
+```python
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="local")
+client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "hi"}],
+    extra_headers={"X-Priority": "high", "X-Timeout-Ms": "5000"},
+)
+```
+
+- **Extensions are sent as headers**, so the request body stays spec-compliant:
+  - `X-Priority: high | normal | low`. Default `normal`.
+  - `X-Timeout-Ms`. Default `30000`, max `120000`.
+- **Response headers:** `X-Request-Id`, `X-Queue-Ms`, `X-Upstream-Ms`.
+- **Errors** use the OpenAI error shape `{"error": {"message", "type", "code"}}`:
+
+  | Code | Meaning |
+  |---|---|
+  | `404 model_not_found` | Model is not in the config |
+  | `429 queue_full` | Shed at admission; includes `Retry-After` |
+  | `503 model_unavailable` | Circuit breaker is open, or Temporal is unreachable |
+  | `504 deadline_exceeded` | Timeout reached before a result came back |
+  | `502 upstream_error` | Non-retryable model error, or retries exhausted |
+
+- **`GET /v1/models`** lists the models from config, in OpenAI format.
+- **Not supported yet:** `stream: true` returns 400.
+
+---
+
+## 2. Model registry (`models.yaml`)
+
+**Adding a model means adding one YAML entry.** Gateway, workers and mock-llm all read the same file. A small script generates one Compose worker service per model from it.
+
+```yaml
+models:
+  gpt-4o-mini:
+    upstream:
+      type: openai              # OpenAI-compatible passthrough (OpenAI, Fireworks, Gemini compat, vLLM)
+      base_url: http://mock-llm:9000/v1
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+    limits:
+      max_concurrency: 40       # in-flight calls across ALL workers -> 20 activity slots per replica
+      rpm: 3000                 # -> task-queue rate limit of 50/s, enforced by the Temporal server
+    queue:
+      max_backlog: { high: 400, normal: 200, low: 100 }  # admit priority p only while backlog < cap[p]
+    timeouts:
+      attempt_ms: 15000         # start_to_close: one upstream call
+    retry:
+      max_attempts: 3
+    workers:
+      replicas: 2
+    mock:                       # read only by mock-llm
+      latency_ms: { p50: 600, p99: 2000 }
+      error_rate: 0.01
+
+  claude-sonnet:
+    upstream: { type: anthropic, base_url: http://mock-llm:9000/anthropic, model: claude-sonnet, api_key_env: ANTHROPIC_API_KEY }
+    limits:   { max_concurrency: 20, rpm: 1000 }
+    queue:    { max_backlog: { high: 200, normal: 100, low: 50 } }
+    workers:  { replicas: 2 }
+    mock:     { latency_ms: { p50: 1500, p99: 5000 }, error_rate: 0.02 }
+
+  llama-70b:
+    upstream: { type: openai, base_url: http://mock-llm:9000/v1, model: llama-70b, api_key_env: FIREWORKS_API_KEY }
+    limits:   { max_concurrency: 8, rpm: 600 }
+    queue:    { max_backlog: { high: 100, normal: 50, low: 20 } }
+    workers:  { replicas: 1 }
+    mock:     { latency_ms: { p50: 900, p99: 3000 }, error_rate: 0.01 }
+```
+
+**How the config maps onto Temporal:**
+
+| Config | Temporal mechanism | Scope |
+|---|---|---|
+| model name | Task queue `model-<name>` | One per model |
+| `limits.rpm` | Task-queue activities-per-second limit = `rpm / 60` | **Global.** The server enforces it across all workers of the model. |
+| `limits.max_concurrency` | Max concurrent activity slots per worker = `max_concurrency / replicas` | Per replica. Temporal has no queue-wide concurrency cap, so we split it. If a replica dies, capacity drops; it never goes over the limit. |
+| `X-Priority` | Priority key: high=1, normal=3 (Temporal's default), low=5 | Per request |
+| `X-Timeout-Ms` | `schedule_to_close_timeout` | Per request. Covers queue wait plus all attempts. |
+| `timeouts.attempt_ms` | `start_to_close_timeout` | Per attempt |
+| `retry.max_attempts` | `RetryPolicy` | Per request |
+
+Scaling goes through `workers.replicas` in the YAML. A manual `docker compose --scale` would overshoot the concurrency limit, although the rpm limit would still hold.
+
+---
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+    client["Clients<br/>curl · OpenAI SDK · k6"]
+    lb["nginx LB"]
+    gw["Gateway pods x3<br/>validate · admit · start activity · await result"]
+    cfg["models.yaml<br/>registry + limits"]
+
+    subgraph temporal["Temporal dev server - SQLite file on a volume"]
+        direction TB
+        tq1["task queue<br/>model-gpt-4o-mini"]
+        tq2["task queue<br/>model-claude-sonnet"]
+        tq3["task queue<br/>model-llama-70b"]
+        ui["Web UI :8233"]
+    end
+
+    w1["Workers gpt-4o-mini<br/>x2, 20 slots each"]
+    w2["Workers claude-sonnet<br/>x2, 10 slots each"]
+    w3["Workers llama-70b<br/>x1, 8 slots"]
+
+    subgraph up["Model endpoints - mock-llm locally"]
+        u1["gpt-4o-mini"]
+        u2["claude-sonnet"]
+        u3["llama-70b"]
+    end
+
+    prom["Prometheus + Grafana"]
+
+    client --> lb --> gw
+    gw -- "start standalone activity<br/>priority key + timeouts" --> tq1
+    gw --> tq2
+    gw --> tq3
+    tq1 -- "dispatch to polling worker" --> w1
+    tq2 --> w2
+    tq3 --> w3
+    w1 --> u1
+    w2 --> u2
+    w3 --> u3
+    temporal -. "activity result" .-> gw
+    cfg -.-> gw
+    cfg -.-> w1 & w2 & w3
+    prom -. "scrape /metrics" .-> gw
+    prom -.-> w1 & w2 & w3
+    prom -.-> temporal
+```
+
+### Components
+
+| Component | Responsibility | Key details |
+|---|---|---|
+| **nginx** | Load-balances clients across gateway pods | Round-robin. `max_fails` removes dead pods from rotation. |
+| **Gateway** (x3) | Validates requests, applies admission control, starts one **Standalone Activity** per request, waits for its result | Stateless and never calls models itself, so it scales independently of model capacity. Uses the request ID as the activity ID. Many concurrent result waits share a single gRPC connection to Temporal. |
+| **Admission** (in gateway) | Fails fast instead of failing late | A background poller calls `DescribeTaskQueue` with stats each second, per model, and caches the approximate backlog count and age. A request is admitted only while `backlog < max_backlog[priority]`. Low priority has the smallest cap, so it is shed first. The count is approximate, which is fine for shedding. |
+| **Temporal server** | Holds the per-model queues, dispatches by priority, enforces the rate limit, applies timeouts and retries, persists every request | A task that waits past its `schedule_to_close` deadline times out on the server and never reaches a worker. The Web UI shows every request, its attempts and its errors. |
+| **Model workers** (per model) | The only callers of their model | Poll `model-<name>` with a fixed number of activity slots. The activity calls the upstream and **heartbeats every 2 s from a background task**, so a crashed worker is detected in about 5 s. It returns `{completion, queue_ms, upstream_ms}`, where `queue_ms = started_time - scheduled_time` from the activity info. |
+| **Upstream adapters** (in worker) | Translate to each provider's API | `openai` is a passthrough, since Fireworks and Gemini also expose OpenAI-compatible APIs. `anthropic` translates between chat.completions and Messages. 429 → retryable error with `next_retry_delay = Retry-After`. 5xx/timeout → retryable. 4xx → non-retryable. |
+| **mock-llm** | Simulates every model from `models.yaml` | Log-normal latency, an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` injects faults. |
+| **Prometheus + Grafana** | Metrics and dashboards | Section 6. Logs are structured JSON with `request_id` in both gateway and worker. |
+
+**Why Temporal instead of a hand-rolled queue:**
+- Per-model task queues, priority dispatch, a global rate limit, deadline-aware timeouts, retries, crash recovery and a per-request UI all come built in.
+- The local dev server runs the same code paths as production.
+- The cost: every request is written to Temporal's database. That adds a few tens of milliseconds, which is small next to 0.5 to 5 second model calls. It also makes the Temporal server a capacity component we have to measure.
+
+---
+
+## 4. Sync flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant G as Gateway pod
+    participant T as Temporal server
+    participant W as Worker for model X
+    participant U as Upstream model X
+
+    C->>G: POST /v1/chat/completions (X-Priority, X-Timeout-Ms)
+    G->>G: model in registry? map priority to key 1/3/5
+    alt cached backlog of model-X over cap for this priority
+        G-->>C: 429 queue_full + Retry-After
+    else admitted
+        G->>T: start standalone activity (id = request_id, task queue model-X, priority key, schedule_to_close = timeout)
+        T-->>G: accepted and persisted
+        G->>T: await result (long-poll)
+        W->>T: poll model-X (when a slot is free, within the rate limit)
+        T-->>W: highest-priority task
+        W->>U: POST chat completion (start_to_close = attempt timeout)
+        alt success
+            U-->>W: completion
+            W->>T: complete activity {completion, queue_ms, upstream_ms}
+            T-->>G: result
+            G-->>C: 200 chat.completion + X-Queue-Ms
+        else 429 / 5xx / attempt timeout, budget remains
+            W->>T: fail attempt (next_retry_delay = Retry-After if given)
+            T->>T: reschedule the same task on model-X
+        else schedule_to_close reached (queued too long or out of retries)
+            T-->>G: timeout
+            G-->>C: 504 deadline_exceeded
+        end
+    end
+```
+
+**What priority means:**
+- Priority decides which task is dispatched to the next free worker slot.
+- It never preempts a call already in flight.
+- Under overload, low priority is shed first (smallest backlog cap), then normal. High-priority queue wait stays flat until the model is fully saturated by high-priority traffic alone.
+- Low priority can starve under sustained load. That is intended: it gets a fast 429 with `Retry-After` instead of a slow 504.
+
+---
+
+## 5. Scaling and saturation
+
+| Tier | How it scales | Saturates when |
+|---|---|---|
+| Gateway | Horizontally, stateless | CPU or connections run out. Cheap to add pods. |
+| Workers (per model) | `workers.replicas`, **up to the model's limit** | The model's own ceiling is reached |
+| Temporal dev server | Single process with SQLite | Persistence write throughput runs out. **Likely the first shared bottleneck** at high total RPS across all models. |
+
+A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 60)`. For example, `gpt-4o-mini` gives min(40 / 0.6 s, 50) = **50 rps**, so the rate limit binds first.
+
+Load tests ramp past that ceiling. Expected behavior beyond it:
+- Throughput flattens at the ceiling.
+- Backlog and queue wait rise.
+- Low priority starts getting 429s, then normal priority.
+- High-priority p99 holds.
+
+Adding workers past the ceiling does not help. A separate test pushes total load across all models to find the Temporal server's own saturation point.
+
+---
+
+## 6. Observability
+
+| Where | Metric | Why |
+|---|---|---|
+| Gateway | `requests_total{model, priority, status}`, `e2e_latency_seconds` histogram, `queue_wait_seconds` histogram, `shed_total{model, priority}` | RED metrics (rate, errors, duration) plus the main saturation signal (queue wait) |
+| Gateway (backlog poller) | `task_queue_backlog{model}`, `task_queue_backlog_age_seconds{model}` | Shows backlog building up before latency degrades |
+| Worker (Temporal SDK) | `temporal_activity_schedule_to_start_latency` (queue wait), `temporal_worker_task_slots_available` (**utilization**), `temporal_activity_execution_failed` | Shows when a model is saturated and how often it fails |
+| Worker (ours) | `upstream_latency_seconds{model}`, `upstream_errors_total{model, code}` | Separates model slowness from queueing |
+| Temporal server | `--metrics-port` scrape: persistence latency, request rate | Shows when the shared server is saturated |
+| mock-llm | `limit_exceeded_429_total{model}` | Should always be 0. This proves we respect rate limits. |
+| Temporal Web UI | Per-request history: attempts, errors, timings | Debugging individual requests |
+
+The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by priority, backlog, slot utilization) and one row for the Temporal server.
+
+---
+
+## 7. Fault tolerance
+
+**Replicas:**
+- Gateway x3 behind nginx.
+- Workers with ≥2 replicas per model where the limit allows.
+- `restart: unless-stopped` on every service.
+- `/healthz` for liveness and `/readyz` for readiness. Readiness includes a Temporal health check.
+- Temporal runs with `--db-filename` on a named volume. The dev server is in-memory by default, so without this a restart would lose state.
+
+| Failure | Detected by | Behavior | Recovery |
+|---|---|---|---|
+| **Gateway pod dies** | nginx `max_fails`, Docker healthcheck | Its waiting clients get 502 and retry; other pods keep serving. Its activities still finish and their results are stored in Temporal. If the client sends an `Idempotency-Key`, it is used as the activity ID, so a retry picks up the existing result instead of calling the model a second time. | Docker restarts the pod; nginx re-adds it. |
+| **Worker dies mid-call** | Heartbeat timeout (~5 s) | Temporal retries the attempt on another worker if time remains. Delivery is **at-least-once**: the model may be called twice, the trade-off for not losing requests. | Remaining replicas continue under the limit. Docker restarts the worker. |
+| **Model returns 429** | Activity error | Retried after `Retry-After` via `next_retry_delay`, within the request's deadline | Automatic |
+| **Model returns 5xx / times out** | Activity error, `start_to_close` | Exponential-backoff retries within `schedule_to_close`. 4xx is non-retryable and fails fast. | Automatic |
+| **Model fully down** | Each gateway pod tracks the failure rate of results per model | A local circuit breaker per pod returns 503 fast instead of queueing doomed work | Half-open probe after cooldown |
+| **Overload** | Backlog stats | Per-priority backlog caps shed low priority first. Tasks that pass their deadline while queued time out on the server and never reach a worker. | Add workers up to the limit; raise model limits if the account allows. |
+| **Temporal server down** | `/readyz` | All requests return 503 fast. Running activities cannot complete. | Restart. State survives in the SQLite file. Production would use a multi-node cluster or Temporal Cloud. |
+| **Deploy (SIGTERM)** | n/a | Gateway: fails `/readyz` and drains its waiting requests. Worker: stops polling and finishes in-flight activities within the graceful-shutdown timeout. | Rolling restart |
+
+**Durability:**
+- Every admitted request is persisted by Temporal before the gateway waits on it. It survives worker crashes and is retried within its deadline.
+- The client's HTTP connection is not durable. If the gateway pod holding it dies, the client must retry. An `Idempotency-Key` makes that retry free.
+
+**Known single points of failure (local setup):** one Temporal dev server and one nginx.
