@@ -45,3 +45,18 @@ services:
     depends_on:
       temporal: { condition: service_healthy }
       mock-llm: { condition: service_started }
+  worker-tiny-1b:
+    image: dsah:local
+    build: .
+    command: ["worker"]
+    environment:
+      MODEL: "tiny-1b"
+      TEMPORAL_ADDRESS: temporal:7233
+    volumes: ["./models.yaml:/etc/llm/models.yaml:ro"]
+    labels: { prometheus.scrape: "true", prometheus.port: "9100" }
+    deploy: { replicas: 1 }
+    stop_grace_period: 65s
+    restart: unless-stopped
+    depends_on:
+      temporal: { condition: service_healthy }
+      mock-llm: { condition: service_started }

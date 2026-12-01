@@ -7,7 +7,7 @@ Everything runs locally under Docker Compose:
 | Piece | Local setup |
 |---|---|
 | Queues, scheduling, retries, durability | The Temporal dev server (`temporal server start-dev`). It runs the same server code and the same SDK APIs as a production Temporal cluster or Temporal Cloud. |
-| Upstream models | A **mock-llm** container with fake model endpoints; no real provider is called. Latency = `ms_per_char × message length`: small models have a small multiplier, large models a large one. It enforces each model's concurrency limit. Load tests stay deterministic and free, and we can see right away if the gateway ever goes over a limit. |
+| Upstream models | A **mock-llm** container with fake model endpoints; no real provider is called. Latency = `time_per_out_token_ms × output tokens` (output = prompt tokens, capped by `max_tokens`): small models have a small per-token time, large models a large one. It enforces each model's concurrency limit. Load tests stay deterministic and free, and we can see right away if the gateway ever goes over a limit. |
 
 ---
 
@@ -45,7 +45,7 @@ client.chat.completions.create(
   | Code | Meaning |
   |---|---|
   | `404 model_not_found` | Model is not in the config |
-  | `429 queue_full` | Shed at admission; includes `Retry-After` |
+  | `429 queue_full` | Only if the optional `max_backlog` safety cap is configured (off by default) |
   | `503 model_unavailable` | Circuit breaker is open, or Temporal is unreachable |
   | `504 deadline_exceeded` | Timeout reached before a result came back |
   | `502 upstream_error` | Non-retryable model error, or retries exhausted |
@@ -70,31 +70,31 @@ models:
     limits:
       max_concurrency: 40       # in-flight calls across ALL workers -> 20 activity slots per replica
       rpm: 3000                 # -> task-queue rate limit of 50/s, enforced by the Temporal server
-    queue:
-      max_backlog: { high: 400, normal: 200, low: 100 }  # admit only while tasks queued ahead of you < cap[p]
     timeouts:
       attempt_ms: 15000         # start_to_close: one upstream call
     retry:
       max_attempts: 3
     workers:
       replicas: 2
-    mock:                       # mock-llm sleeps ms_per_char x total message characters
-      ms_per_char: 1            # small model -> fast
+    mock:                       # mock-llm sleeps time_per_out_token_ms x output tokens
+      time_per_out_token_ms: 4  # small model -> fast
       error_rate: 0.01
 
   claude-sonnet:
     upstream: { type: anthropic, base_url: http://mock-llm:9000/anthropic, model: claude-sonnet, api_key_env: ANTHROPIC_API_KEY }
     limits:   { max_concurrency: 20, rpm: 1000 }
-    queue:    { max_backlog: { high: 200, normal: 100, low: 50 } }
     workers:  { replicas: 2 }
-    mock:     { ms_per_char: 5, error_rate: 0.02 }    # large model -> slow
+    mock:     { time_per_out_token_ms: 20, error_rate: 0.02 }    # large model -> slow
 
   llama-70b:
     upstream: { type: openai, base_url: http://mock-llm:9000/openai, model: llama-70b, api_key_env: FIREWORKS_API_KEY }
     limits:   { max_concurrency: 8, rpm: 600 }
-    queue:    { max_backlog: { high: 100, normal: 50, low: 20 } }
     workers:  { replicas: 1 }
-    mock:     { ms_per_char: 3, error_rate: 0.01 }    # mid-size model
+    mock:     { time_per_out_token_ms: 12, error_rate: 0.01 }    # mid-size model
+
+  # A mock model can be one line; everything else is defaulted
+  # (mock endpoint, max_concurrency 10, rpm 600, 1 replica). Apply with `make deploy`.
+  tiny-1b: { mock: { time_per_out_token_ms: 2 } }
 ```
 
 **How the config maps onto Temporal:**
@@ -119,7 +119,7 @@ Scaling goes through `workers.replicas` in the YAML. A manual `docker compose --
 flowchart LR
     client["Clients<br/>curl · OpenAI SDK · k6"]
     lb["nginx LB"]
-    gw["Gateway pods x3<br/>validate · admit · start activity · await result"]
+    gw["Gateway pods x3<br/>validate · start activity · await result"]
     cfg["models.yaml<br/>registry + limits"]
 
     subgraph temporal["Temporal dev server - SQLite file on a volume"]
@@ -165,12 +165,12 @@ flowchart LR
 | Component | Responsibility | Key details |
 |---|---|---|
 | **nginx** | Load-balances clients across gateway pods | Round-robin. `max_fails` removes dead pods from rotation. |
-| **Gateway** (x3) | Validates requests, applies admission control, starts one **Standalone Activity** per request, waits for its result | Stateless and never calls models itself, so it scales independently of model capacity. Uses the request ID as the activity ID. Many concurrent result waits share a single gRPC connection to Temporal. |
-| **Admission** (in gateway) | Fails fast instead of failing late | A background poller calls `DescribeTaskQueue` with `report_stats` each second, per model, and caches **backlog per priority key** (`stats_by_priority_key`). A request is admitted only while the number of tasks queued *ahead of it* (same or higher priority) is under `max_backlog[priority]`. A burst of low-priority traffic therefore never sheds high-priority requests. Low priority has the smallest cap, so it is shed first. The counts are approximate and up to 1 s stale, which is fine for shedding. |
+| **Gateway** (x3) | Validates requests, starts one **Standalone Activity** per request, waits for its result | Stateless and never calls models itself, so it scales independently of model capacity. Uses the request ID as the activity ID. Many concurrent result waits share a single gRPC connection to Temporal. |
+| **Admission** (in gateway) | Every valid request is admitted. Its deadline is the only limit. | There is **no queue cap by default**. As long as a request can still finish within `X-Timeout-Ms`, it gets its chance at inference. Temporal enforces the deadline: a task whose `schedule_to_close` passes while it is queued is dropped by the server and never reaches a worker, so no inference is wasted on it. A background poller still reads **backlog per priority key** (`DescribeTaskQueue` with `report_stats`) every second. That feeds the dashboard and an **optional** `max_backlog` safety cap, which protects Temporal storage from unbounded growth. |
 | **Temporal server** | Holds the per-model queues, dispatches by priority, enforces the rate limit, applies timeouts and retries, persists every request | A task that waits past its `schedule_to_close` deadline times out on the server and never reaches a worker. The Web UI shows every request, its attempts and its errors. |
 | **Model workers** (per model) | The only callers of their model | Poll `model-<name>` with a fixed number of activity slots. The activity calls the upstream and **heartbeats every 2 s from a background task**, so a crashed worker is detected in about 5 s. It returns `{completion, queue_ms, upstream_ms}`, where `queue_ms = started_time - scheduled_time` from the activity info. |
 | **Upstream adapters** (in worker) | Translate to each provider's API | `openai` is a passthrough, since Fireworks and Gemini also expose OpenAI-compatible APIs. `anthropic` translates between chat.completions and Messages. 429 → retryable error with `next_retry_delay = Retry-After`. 5xx/timeout → retryable. 4xx → non-retryable. |
-| **mock-llm** | Fake endpoints for every model in `models.yaml`: `/openai/v1/chat/completions` and `/anthropic/v1/messages` | Sleeps `ms_per_char × message characters`, has an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` changes error rate or speed at runtime. |
+| **mock-llm** | Fake endpoints for every model in `models.yaml`: `/openai/v1/chat/completions` and `/anthropic/v1/messages` | Sleeps `time_per_out_token_ms × output tokens` (output = prompt tokens, capped by `max_tokens`), has an error rate, and **returns 429 when that model's `max_concurrency` is exceeded**. Its 429 count should stay at 0 if the gateway works. `POST /admin/fault` changes error rate or speed at runtime. |
 | **Prometheus + Grafana** | Metrics and dashboards | Section 6. Logs are structured JSON with `request_id` in both gateway and worker. |
 
 **Why Temporal instead of a hand-rolled queue:**
@@ -193,9 +193,9 @@ sequenceDiagram
 
     C->>G: POST /v1/chat/completions (X-Priority, X-Timeout-Ms)
     G->>G: model in registry? map priority to key 1/3/5
-    alt tasks queued ahead (same or higher priority) over cap
+    alt optional max_backlog cap set and exceeded (off by default)
         G-->>C: 429 queue_full + Retry-After
-    else admitted
+    else admitted (default: always)
         G->>T: start standalone activity (id = request_id, task queue model-X, priority key, schedule_to_close = timeout)
         T-->>G: accepted and persisted
         G->>T: await result (long-poll)
@@ -220,8 +220,8 @@ sequenceDiagram
 **What priority means:**
 - Priority decides which task is dispatched to the next free worker slot.
 - It never preempts a call already in flight.
-- Under overload, low priority is shed first (smallest backlog cap), then normal. High-priority queue wait stays flat until the model is fully saturated by high-priority traffic alone.
-- Low priority can starve under sustained load. That is intended: it gets a fast 429 with `Retry-After` instead of a slow 504.
+- Under overload, every request still gets its chance. High-priority tasks are dispatched first, so high-priority queue wait stays flat until the model is saturated by high-priority traffic alone.
+- Low priority waits behind everything else. If its deadline passes while it is queued, Temporal drops it (504) before any inference is done. Under sustained overload, low priority starves; that is the intended trade-off.
 
 ---
 
@@ -233,12 +233,12 @@ sequenceDiagram
 | Workers (per model) | `workers.replicas`, **up to the model's limit** | The model's own ceiling is reached |
 | Temporal dev server | Single process with SQLite | Persistence write throughput runs out. **Likely the first shared bottleneck** at high total RPS across all models. |
 
-A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 60)`. Mock latency is `ms_per_char × chars`. For `gpt-4o-mini` with 300-character messages, latency is 0.3 s, giving min(40 / 0.3 s, 3000 / 60) = min(133, 50) = **50 rps**. The rpm limit binds first.
+A model's ceiling is `throughput_max = min(max_concurrency / avg_latency, rpm / 60)`. Mock latency is `time_per_out_token_ms × output tokens`. For `gpt-4o-mini` (4 ms/token) with 75 output tokens, latency is 0.3 s, giving min(40 / 0.3 s, 3000 / 60) = min(133, 50) = **50 rps**. The rpm limit binds first.
 
 Load tests ramp past that ceiling. Expected behavior beyond it:
 - Throughput flattens at the ceiling.
 - Backlog and queue wait rise.
-- Low priority starts getting 429s, then normal priority.
+- Low priority starts timing out (504) first, then normal priority. Nothing is rejected early.
 - High-priority p99 holds.
 
 Adding workers past the ceiling does not help. A separate test pushes total load across all models to find the Temporal server's own saturation point.
@@ -278,7 +278,7 @@ The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by prior
 | **Model returns 429** | Activity error | Retried after `Retry-After` via `next_retry_delay`, within the request's deadline | Automatic |
 | **Model returns 5xx / times out** | Activity error, `start_to_close` | Exponential-backoff retries within `schedule_to_close`. 4xx is non-retryable and fails fast. | Automatic |
 | **Model fully down** | Each gateway pod tracks the failure rate of results per model | A local circuit breaker per pod returns 503 fast instead of queueing doomed work | Half-open probe after cooldown |
-| **Overload** | Backlog stats | Per-priority backlog caps shed low priority first. Tasks that pass their deadline while queued time out on the server and never reach a worker. | Add workers up to the limit; raise model limits if the account allows. |
+| **Overload** | Backlog stats, queue wait | Every request is admitted, and priority decides dispatch order. Tasks that pass their deadline while queued time out on the server (504) and never reach a worker, so no inference is wasted. The optional `max_backlog` cap can be turned on to protect Temporal storage. | Add workers up to the limit; raise model limits if the account allows. |
 | **Temporal server down** | `/readyz` | All requests return 503 fast. Running activities cannot complete. | Restart. State survives in the SQLite file. Production would use a multi-node cluster or Temporal Cloud. |
 | **Deploy (SIGTERM)** | n/a | Gateway: fails `/readyz` and drains its waiting requests. Worker: stops polling and finishes in-flight activities within the graceful-shutdown timeout. | Rolling restart |
 

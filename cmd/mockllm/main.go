@@ -3,11 +3,12 @@
 //   - POST /openai/v1/chat/completions   (OpenAI-compatible models)
 //   - POST /anthropic/v1/messages        (Anthropic Messages API shape)
 //
-// Latency = ms_per_char x total characters of message content (per model, from models.yaml),
-// so small models answer fast and large models answer slowly.
+// Latency = time_per_out_token_ms x output tokens (per model, from models.yaml), so small models
+// answer fast and large models answer slowly. Output tokens = prompt length in tokens (chars/4),
+// capped by the request max_tokens.
 // Each model's max_concurrency is enforced: requests over the limit get 429, which proves the
 // gateway never exceeds a model's rate limit (mock_limit_exceeded_total should stay 0).
-// POST /admin/fault {"model": "...", "error_rate": 0.5, "ms_per_char": 10} changes behavior at runtime.
+// POST /admin/fault {"model": "...", "error_rate": 0.5, "time_per_out_token_ms": 40} changes behavior at runtime.
 package main
 
 import (
@@ -42,17 +43,17 @@ var (
 )
 
 type modelState struct {
-	cfg       *config.Model
-	inflight  atomic.Int64
-	mu        sync.RWMutex
-	msPerChar float64
-	errorRate float64
+	cfg        *config.Model
+	inflight   atomic.Int64
+	mu         sync.RWMutex
+	msPerToken float64
+	errorRate  float64
 }
 
 func (s *modelState) params() (float64, float64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.msPerChar, s.errorRate
+	return s.msPerToken, s.errorRate
 }
 
 type server struct {
@@ -66,9 +67,10 @@ type message struct {
 }
 
 type request struct {
-	Model    string    `json:"model"`
-	Messages []message `json:"messages"`
-	System   string    `json:"system"`
+	Model     string    `json:"model"`
+	Messages  []message `json:"messages"`
+	System    string    `json:"system"`
+	MaxTokens int       `json:"max_tokens"`
 }
 
 func main() {
@@ -76,7 +78,7 @@ func main() {
 	cfg := config.MustLoad()
 	s := &server{byUpstream: map[string]*modelState{}, log: log}
 	for _, m := range cfg.Models {
-		s.byUpstream[m.Upstream.Model] = &modelState{cfg: m, msPerChar: m.Mock.MsPerChar, errorRate: m.Mock.ErrorRate}
+		s.byUpstream[m.Upstream.Model] = &modelState{cfg: m, msPerToken: m.Mock.TimePerOutTokenMs, errorRate: m.Mock.ErrorRate}
 	}
 
 	mux := http.NewServeMux()
@@ -126,8 +128,14 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request, api string) {
 			last = m.Content
 		}
 	}
-	msPerChar, errorRate := st.params()
-	delay := time.Duration(msPerChar * float64(chars) * float64(time.Millisecond))
+	// The mock "answers" with as many tokens as the prompt, stopping early at max_tokens (like a real model).
+	promptTokens := chars/4 + 1
+	outTokens := promptTokens
+	if req.MaxTokens > 0 && req.MaxTokens < outTokens {
+		outTokens = req.MaxTokens
+	}
+	msPerToken, errorRate := st.params()
+	delay := time.Duration(msPerToken * float64(outTokens) * float64(time.Millisecond))
 
 	select {
 	case <-time.After(delay):
@@ -142,8 +150,8 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request, api string) {
 		return
 	}
 
-	reply := fmt.Sprintf("[%s mock] %d chars in %dms. You said: %s", name, chars, delay.Milliseconds(), shorten(last))
-	promptTokens, completionTokens := chars/4+1, len(reply)/4+1
+	reply := fmt.Sprintf("[%s mock] %d output tokens in %dms. You said: %s", name, outTokens, delay.Milliseconds(), shorten(last))
+	completionTokens := outTokens
 	id := fmt.Sprintf("mock-%d", rand.Int64())
 	w.Header().Set("Content-Type", "application/json")
 	requests.WithLabelValues(name, "200").Inc()
@@ -167,9 +175,9 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request, api string) {
 
 func (s *server) fault(w http.ResponseWriter, r *http.Request) {
 	var f struct {
-		Model     string   `json:"model"`
-		ErrorRate *float64 `json:"error_rate"`
-		MsPerChar *float64 `json:"ms_per_char"`
+		Model      string   `json:"model"`
+		ErrorRate  *float64 `json:"error_rate"`
+		MsPerToken *float64 `json:"time_per_out_token_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -189,12 +197,12 @@ func (s *server) fault(w http.ResponseWriter, r *http.Request) {
 	if f.ErrorRate != nil {
 		st.errorRate = *f.ErrorRate
 	}
-	if f.MsPerChar != nil {
-		st.msPerChar = *f.MsPerChar
+	if f.MsPerToken != nil {
+		st.msPerToken = *f.MsPerToken
 	}
-	out := map[string]any{"model": st.cfg.Name, "error_rate": st.errorRate, "ms_per_char": st.msPerChar}
+	out := map[string]any{"model": st.cfg.Name, "error_rate": st.errorRate, "time_per_out_token_ms": st.msPerToken}
 	st.mu.Unlock()
-	s.log.Info("fault updated", "model", st.cfg.Name, "error_rate", out["error_rate"], "ms_per_char", out["ms_per_char"])
+	s.log.Info("fault updated", "model", st.cfg.Name, "error_rate", out["error_rate"], "time_per_out_token_ms", out["time_per_out_token_ms"])
 	_ = json.NewEncoder(w).Encode(out)
 }
 

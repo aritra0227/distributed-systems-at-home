@@ -220,9 +220,9 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 	opts := client.StartActivityOptions{
 		ID:                     "chat-" + newID(),
 		TaskQueue:              config.TaskQueue(m.Name),
-		ScheduleToCloseTimeout: timeout,                // whole budget: queue wait + all attempts
+		ScheduleToCloseTimeout: timeout,               // whole budget: queue wait + all attempts
 		StartToCloseTimeout:    min(attempt, timeout), // one upstream call
-		HeartbeatTimeout:       5 * time.Second,        // detect crashed workers quickly
+		HeartbeatTimeout:       5 * time.Second,       // detect crashed workers quickly
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:        200 * time.Millisecond,
 			BackoffCoefficient:     2,

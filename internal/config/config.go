@@ -21,8 +21,11 @@ type Limits struct {
 	RPM            int `yaml:"rpm"`
 }
 
+// Queue.MaxBacklog is an OPTIONAL safety valve (priority name -> cap). Leave it unset to admit every
+// request and let the per-request deadline decide: Temporal drops tasks whose deadline passes while
+// queued, so no inference is wasted on expired requests.
 type Queue struct {
-	MaxBacklog map[string]int64 `yaml:"max_backlog"` // priority name -> cap
+	MaxBacklog map[string]int64 `yaml:"max_backlog"`
 }
 
 type Timeouts struct {
@@ -37,10 +40,11 @@ type Workers struct {
 	Replicas int `yaml:"replicas"`
 }
 
-// Mock configures mock-llm: latency = MsPerChar x total characters of message content.
+// Mock configures mock-llm: latency = TimePerOutTokenMs x output tokens.
+// Output tokens = prompt length in tokens (chars/4), capped by the request max_tokens.
 type Mock struct {
-	MsPerChar float64 `yaml:"ms_per_char"`
-	ErrorRate float64 `yaml:"error_rate"`
+	TimePerOutTokenMs float64 `yaml:"time_per_out_token_ms"`
+	ErrorRate         float64 `yaml:"error_rate"`
 }
 
 type Model struct {
@@ -71,7 +75,12 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	for name, m := range c.Models {
+		if m == nil { // allow `my-model: {}`
+			m = &Model{}
+			c.Models[name] = m
+		}
 		m.Name = name
+		applyDefaults(m)
 		if m.Workers.Replicas < 1 {
 			m.Workers.Replicas = 1
 		}
@@ -86,6 +95,28 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	return &c, nil
+}
+
+// applyDefaults lets a mock model be declared with only its name and mock settings.
+func applyDefaults(m *Model) {
+	if m.Upstream.Type == "" {
+		m.Upstream.Type = "openai"
+	}
+	if m.Upstream.BaseURL == "" {
+		m.Upstream.BaseURL = "http://mock-llm:9000/" + m.Upstream.Type
+	}
+	if m.Upstream.Model == "" {
+		m.Upstream.Model = m.Name
+	}
+	if m.Limits.MaxConcurrency == 0 {
+		m.Limits.MaxConcurrency = 10
+	}
+	if m.Limits.RPM == 0 {
+		m.Limits.RPM = 600
+	}
+	if m.Mock.TimePerOutTokenMs == 0 {
+		m.Mock.TimePerOutTokenMs = 10
+	}
 }
 
 func MustLoad() *Config {

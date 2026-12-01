@@ -1,5 +1,13 @@
 # Model registry: the single source of truth for gateway, workers and mock-llm.
-# Adding a model = add an entry here, then run `make compose` to regenerate worker services.
+#
+# Add a mock model with ONE line, then run `make deploy`:
+#   my-model: { mock: { time_per_out_token_ms: 15 } }
+#
+# Everything else has defaults: openai-style mock endpoint, max_concurrency 10, rpm 600,
+# 1 worker replica, 30s attempt timeout, 3 attempts.
+#
+# Mock latency = time_per_out_token_ms x output tokens
+#   (output tokens = prompt length in tokens = chars/4, capped by the request max_tokens)
 models:
   gpt-4o-mini:
     upstream:
@@ -10,40 +18,29 @@ models:
     limits:
       max_concurrency: 40       # in-flight calls across ALL workers -> split per replica
       rpm: 3000                 # -> task-queue rate limit (rpm/60 per second), enforced by Temporal server
-    queue:
-      max_backlog: { high: 400, normal: 200, low: 100 }  # admit only while tasks ahead of you < cap
     timeouts:
       attempt_ms: 15000         # start_to_close for one upstream call
     retry:
       max_attempts: 3
     workers:
       replicas: 2
-    mock:                       # mock-llm sleeps ms_per_char x total message characters
-      ms_per_char: 1            # small model -> fast
+    mock:
+      time_per_out_token_ms: 4  # small model -> fast
       error_rate: 0.01
 
   claude-sonnet:
-    upstream:
-      type: anthropic           # adapter translates chat.completions <-> Anthropic Messages
-      base_url: http://mock-llm:9000/anthropic
-      model: claude-sonnet
-      api_key_env: ANTHROPIC_API_KEY
+    upstream: { type: anthropic, model: claude-sonnet, api_key_env: ANTHROPIC_API_KEY }
     limits: { max_concurrency: 20, rpm: 1000 }
-    queue: { max_backlog: { high: 200, normal: 100, low: 50 } }
-    timeouts: { attempt_ms: 30000 }
-    retry: { max_attempts: 3 }
     workers: { replicas: 2 }
-    mock: { ms_per_char: 5, error_rate: 0.02 }    # large model -> slow
+    mock: { time_per_out_token_ms: 20, error_rate: 0.02 }   # large model -> slow
 
   llama-70b:
-    upstream:
-      type: openai
-      base_url: http://mock-llm:9000/openai
-      model: llama-70b
-      api_key_env: FIREWORKS_API_KEY
     limits: { max_concurrency: 8, rpm: 600 }
-    queue: { max_backlog: { high: 100, normal: 50, low: 20 } }
-    timeouts: { attempt_ms: 20000 }
-    retry: { max_attempts: 3 }
-    workers: { replicas: 1 }
-    mock: { ms_per_char: 3, error_rate: 0.01 }    # mid-size model
+    mock: { time_per_out_token_ms: 12, error_rate: 0.01 }   # mid-size model
+
+  # Minimal entry: everything else defaulted.
+  tiny-1b: { mock: { time_per_out_token_ms: 2 } }
+
+  # Optional safety valve (not set by default): cap the number of tasks queued ahead of a request.
+  # Without it, every request is admitted and its deadline (X-Timeout-Ms) is the only limit.
+  #   queue: { max_backlog: { high: 400, normal: 200, low: 100 } }

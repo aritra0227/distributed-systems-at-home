@@ -34,9 +34,9 @@ func main() {
 	llm.SlotsTotal.WithLabelValues(name).Set(float64(slots))
 
 	w := worker.New(c, config.TaskQueue(name), worker.Options{
-		MaxConcurrentActivityExecutionSize: slots,                    // per-replica share of max_concurrency
+		MaxConcurrentActivityExecutionSize: slots,                   // per-replica share of max_concurrency
 		TaskQueueActivitiesPerSecond:       m.ActivitiesPerSecond(), // global rpm limit, enforced server-side
-		WorkerStopTimeout:                  60 * time.Second,         // drain in-flight calls on SIGTERM
+		WorkerStopTimeout:                  60 * time.Second,        // drain in-flight calls on SIGTERM
 	})
 	acts := &llm.Activities{Model: m, HTTP: &http.Client{Timeout: time.Duration(m.Timeouts.AttemptMs) * time.Millisecond}}
 	w.RegisterActivityWithOptions(acts.ChatCompletion, activity.RegisterOptions{Name: llm.ActivityName})

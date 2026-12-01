@@ -4,6 +4,7 @@ An OpenAI-compatible gateway in front of several LLMs. Each request carries a **
 
 - Design, diagrams and fault tolerance: [DESIGN.md](DESIGN.md)
 - Planned batch API: [BATCH_P2.md](BATCH_P2.md)
+- **How to operate it: [OPERATIONS.md](OPERATIONS.md)**
 
 ```
 client ──> nginx ──> gateway x3 ──(Standalone Activity, priority + deadline)──> Temporal task queue per model
@@ -11,7 +12,7 @@ client ──> nginx ──> gateway x3 ──(Standalone Activity, priority + d
                          mock model endpoints <── per-model worker pools <─────────┘
 ```
 
-All model endpoints are **mocks** (`mock-llm`). No real provider is ever called. A mock sleeps `ms_per_char × message length`, so small models answer fast and large models answer slowly. It also enforces each model's concurrency limit, returning 429 above it.
+All model endpoints are **mocks** (`mock-llm`). No real provider is ever called. A mock sleeps `time_per_out_token_ms × output tokens` (output = prompt length in tokens, capped by `max_tokens`), so small models answer fast and large models answer slowly. It also enforces each model's concurrency limit, returning 429 above it.
 
 ---
 
@@ -78,17 +79,25 @@ client.chat.completions.create(model="claude-sonnet", messages=[{"role": "user",
 
 | Status | Meaning |
 |---|---|
-| 429 `queue_full` | Shed: too many tasks queued ahead of you at your priority |
+| 429 `queue_full` | Only if the optional `max_backlog` cap is set in models.yaml (off by default) |
 | 503 `model_unavailable` | Circuit breaker open |
 | 504 `deadline_exceeded` | Timeout hit |
 | 502 `upstream_error` | Retries exhausted |
 
 ## 4. Add a model
 
-1. Add an entry to `models.yaml`: upstream, `limits` (concurrency, rpm), backlog caps, worker replicas, mock speed.
-2. Run `make up`.
+Add one line to `models.yaml`:
 
-The gateway, workers and mock all read the same file, a worker service is generated for the model, and Prometheus discovers it automatically.
+```yaml
+  my-model: { mock: { time_per_out_token_ms: 15 } }
+```
+
+Then run `make deploy`. That does three things:
+- generates and starts the model's worker service
+- rolling-restarts mock-llm and the gateway pods so they load the new config
+- lets Prometheus and the Grafana dashboard pick the model up automatically
+
+Everything except the mock speed has defaults; see the comments in `models.yaml`.
 
 ## 5. Load test and find the saturation point
 
@@ -100,12 +109,12 @@ make loadtest                                        # gpt-4o-mini, ramp to 150 
 make loadtest MODEL=claude-sonnet MAX_RPS=60 DURATION=2m CHARS=200 TIMEOUT_MS=10000
 ```
 
-Expected ceiling: `min(max_concurrency / latency, rpm / 60)`. For gpt-4o-mini with 300-char messages that is min(40 / 0.3 s, 50) = **50 rps**.
+Expected ceiling: `min(max_concurrency / latency, rpm / 60)`. For gpt-4o-mini (4 ms/token) with 75 output tokens that is min(40 / 0.3 s, 50) = **50 rps**.
 
 Watch the Grafana dashboard as the ramp passes the ceiling:
 - Throughput flattens.
 - Queue wait and backlog climb.
-- Low priority is shed (429) first, then normal.
+- Low priority times out (504) first, then normal. Nothing is rejected early.
 - High priority keeps succeeding.
 - "Rate-limit violations" stays 0.
 
@@ -115,8 +124,8 @@ Watch the Grafana dashboard as the ramp passes the ceiling:
 # make claude-sonnet fail 80% of the time -> retries, then breaker opens (503)
 curl -s localhost:9000/admin/fault -d '{"model":"claude-sonnet","error_rate":0.8}'
 
-# make gpt-4o-mini 10x slower -> queue builds, low priority gets shed (429)
-curl -s localhost:9000/admin/fault -d '{"model":"gpt-4o-mini","ms_per_char":10}'
+# make gpt-4o-mini 10x slower -> queue builds, low priority times out first
+curl -s localhost:9000/admin/fault -d '{"model":"gpt-4o-mini","time_per_out_token_ms":40}'
 
 # kill a gateway pod or a worker mid-load
 docker kill mercor-gateway-2
@@ -126,7 +135,7 @@ docker kill mercor-worker-gpt-4o-mini-1
 ## Layout
 
 ```
-cmd/gateway      HTTP API, admission control, starts Standalone Activities, circuit breaker
+cmd/gateway      HTTP API, starts Standalone Activities, circuit breaker
 cmd/worker       one process = one model; polls model-<name> task queue with N slots
 cmd/mockllm      fake OpenAI + Anthropic endpoints with per-model latency and limits
 cmd/gencompose   renders docker-compose.workers.yml from models.yaml
