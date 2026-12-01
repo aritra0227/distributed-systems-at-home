@@ -5,6 +5,7 @@ An OpenAI-compatible gateway in front of several LLMs. Each request carries a **
 - Design, diagrams and fault tolerance: [DESIGN.md](DESIGN.md)
 - Batch API (Part 2 of the design): [DESIGN.md](DESIGN.md#part-2-adding-a-batch-endpoint)
 - **How to operate it: [OPERATIONS.md](OPERATIONS.md)**
+- **Quick actions (start, load tests, add a model, batch): [QUICK_ACTIONS.md](QUICK_ACTIONS.md)**
 
 ```
 client ──> nginx ──> gateway x3 ──(Standalone Activity, priority + deadline)──> Temporal task queue per model
