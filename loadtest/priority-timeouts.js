@@ -41,5 +41,5 @@ export default function () {
 export function handleSummary(data) {
   const cfg = Object.entries(MODES[MODE]).map(([c, [p, t]]) => `${c}=${p}/${t / 1000}s`).join('  ');
   const out = table(`MODE=${MODE}  model=${MODEL}  ${RATE} req/s for ${DURATION}  [${cfg}]`, CLASSES, data);
-  return { stdout: out, [`/scripts/results/${MODE}.txt`]: out };
+  return { stdout: out, [`/scripts/results/${__ENV.TAG || MODE}.txt`]: out };
 }

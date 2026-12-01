@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker-compose.yml -f docker-compose.workers.yml
 
-.PHONY: compose up deploy down logs ps smoke build loadtest loadtest-quick lt-1-baseline lt-2-timeouts lt-3-priority lt-compare lt-4-all-models
+.PHONY: compose up deploy down logs ps smoke build loadtest loadtest-quick lt-1-baseline lt-2-timeouts lt-3-priority lt-compare lt-4-all-models lt-5-batch lt-6-batch-isolation
 
 compose:            ## regenerate per-model worker services from models.yaml
 	go run ./cmd/gencompose
@@ -69,3 +69,15 @@ lt-compare:         ## run tests 1-3 back to back and print the three result tab
 lt-4-all-models:    ## every model at ~1.5x capacity at once (default 15s)
 	@mkdir -p loadtest/results
 	@$(K6) -e DURATION=$(or $(DURATION),15s) /scripts/all-models.js
+
+lt-5-batch:         ## batch alone: make lt-5-batch ITEMS=1000 MODELS=gpt-4o-mini
+	@python3 loadtest/batch.py --items $(or $(ITEMS),1000) --models $(or $(MODELS),gpt-4o-mini)
+
+lt-6-batch-isolation: ## big batch + test 3 (sync) on the same model at once; compare with lt-3 alone
+	@mkdir -p loadtest/results
+	@python3 loadtest/batch.py --items $(or $(ITEMS),3000) --models gpt-4o-mini > loadtest/results/batch-isolation-batch.txt 2>&1 & \
+	sleep 8; \
+	$(K6) -e MODE=priority -e TAG=priority-with-batch $(LT_ARGS) /scripts/priority-timeouts.js; \
+	echo "waiting for the batch to finish..."; wait; \
+	grep -A3 "=== BATCH" loadtest/results/batch-isolation-batch.txt; \
+	echo; echo "--- sync test 3 WITHOUT batch (from make lt-3-priority) ---"; cat loadtest/results/priority.txt 2>/dev/null || echo "(run make lt-3-priority first)"

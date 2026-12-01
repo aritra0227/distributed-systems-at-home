@@ -435,7 +435,7 @@ curl -s -X POST localhost:8080/v1/batches/batch_.../cancel -H 'X-User-Id: alice'
    - **Sync backlog = 0:** top up the batch backlog to about **2 s of work** (`ceil(rps × 2)`), and cap in-flight batch items at `max_concurrency + target`.
 
    So batch fills the queue as fast as the model can take it while it's idle, and backs off as soon as sync traffic queues.
-3. **Headroom in worker slots:** `max_concurrency` has 25% headroom over `rps × p99 latency` (Part 1, section 2).
+3. **Headroom in worker slots:** `max_concurrency` has 25% headroom over `rps × p99 latency` (formula in `models.yaml`).
    - Batch can use the full rpm, but it can't occupy every slot.
    - The rpm rate limit is the only shared resource, and it is handed out in priority order.
    - A sync request waits at most one dispatch interval behind batch work.
@@ -453,24 +453,3 @@ curl -s -X POST localhost:8080/v1/batches/batch_.../cancel -H 'X-User-Id: alice'
 - Several batches for the same model each read the same batch backlog, so together they can overshoot the 2 s target. A shared per-model dispatcher would fix this.
 - SQLite plus a single batch-service replica is a single point of failure. Production would use Postgres plus object storage (S3/GCS) and multiple replicas.
 - Batch items are submitted one RPC at a time. Very large batches would need bulk submission or a child workflow per chunk.
-
----
-
-## Part 1 addendum: how `max_concurrency` is derived
-
-```
-max_concurrency = ceil( rpm/60  ×  p99_latency_s  ×  1.25 )      # Little's law + 25% headroom
-p99_latency_ms  = time_per_out_token_ms × 256                      # default for mocks (a full 256-token answer)
-slots per worker replica = ceil(max_concurrency / replicas)
-```
-
-Little's law: in-flight = arrival rate × time in system. With `rps × p99` slots, the workers can sustain the **full rpm even when every call is slow**, so the rpm limit, not worker slots, is what binds. The 25% headroom keeps slots free for sync requests while batch runs at full rate.
-
-| Model | rpm | p99 latency | max_concurrency |
-|---|---|---|---|
-| gpt-4o-mini | 3000 | 4 ms × 256 = 1.02 s | ceil(50 × 1.02 × 1.25) = 64 |
-| claude-sonnet | 1000 | 20 ms × 256 = 5.12 s | ceil(16.7 × 5.12 × 1.25) = 107 |
-| llama-70b | 600 | 12 ms × 256 = 3.07 s | ceil(10 × 3.07 × 1.25) = 39 |
-| tiny-1b | 600 | 2 ms × 256 = 0.51 s | ceil(10 × 0.51 × 1.25) = 7 |
-
-Set `max_concurrency` explicitly only for a provider with a hard concurrency cap. Explicit caps are split across replicas rounding down, so they are never exceeded.

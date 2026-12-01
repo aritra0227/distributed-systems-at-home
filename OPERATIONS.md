@@ -76,6 +76,8 @@ make lt-1-baseline      # 1: everyone P1, same 5s timeout
 make lt-2-timeouts      # 2: everyone P1, timeouts 5s / 15s / 30s by class
 make lt-3-priority      # 3: P0+5s / P1+15s / P2+30s
 make lt-4-all-models    # 4: every model overloaded at once for 15s
+make lt-5-batch         # 5: one batch (1000 items) to completion: make lt-5-batch ITEMS=3000 MODELS=gpt-4o-mini,tiny-1b
+make lt-6-batch-isolation  # 6: 3000-item batch + test 3 on the same model at once (compare with lt-3 alone)
 make loadtest-quick     # 30s ramp past the ceiling
 ```
 
