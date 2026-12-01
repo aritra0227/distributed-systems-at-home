@@ -124,7 +124,7 @@ func BatchWorkflow(ctx workflow.Context, batchID string) error {
 		return err
 	}
 	long := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 30 * 24 * time.Hour, HeartbeatTimeout: 20 * time.Second,
+		StartToCloseTimeout: 30 * 24 * time.Hour, HeartbeatTimeout: 5 * time.Second, // SDK heartbeats at 0.8x this, so a cancel lands in ~4s
 		WaitForCancellation: true, RetryPolicy: forever, // a crashed dispatcher resumes from SQLite
 	})
 	err := workflow.ExecuteActivity(long, "BatchDispatch", batchID).Get(long, nil)
