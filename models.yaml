@@ -3,8 +3,13 @@
 # Add a mock model with ONE line, then run `make deploy`:
 #   my-model: { mock: { time_per_out_token_ms: 15 } }
 #
-# Everything else has defaults: openai-style mock endpoint, max_concurrency 10, rpm 600,
-# 1 worker replica, 30s attempt timeout, 3 attempts.
+# Everything else has defaults: openai-style mock endpoint, rpm 600, 1 worker replica,
+# 30s attempt timeout, 3 attempts.
+#
+# max_concurrency is DERIVED from rpm (Little's law), so workers can always sustain the rpm limit:
+#   max_concurrency = ceil( rpm/60  x  p99_latency_s  x  1.25 headroom )
+#   p99_latency_ms defaults to time_per_out_token_ms x 256 (a full 256-token answer)
+# Set max_concurrency explicitly only for a provider with a hard concurrency cap.
 #
 # Mock latency = time_per_out_token_ms x output tokens
 #   (output tokens = prompt length in tokens = chars/4, capped by the request max_tokens)
@@ -16,7 +21,6 @@ models:
       model: gpt-4o-mini
       api_key_env: OPENAI_API_KEY
     limits:
-      max_concurrency: 40       # in-flight calls across ALL workers -> split per replica
       rpm: 3000                 # -> task-queue rate limit (rpm/60 per second), enforced by Temporal server
       # tokens_per_second: 5000  # NOT IMPLEMENTED: providers also limit token throughput (TPM/TPS).
       #                          # We could factor it in by charging prompt + max_tokens against a
@@ -33,12 +37,12 @@ models:
 
   claude-sonnet:
     upstream: { type: anthropic, model: claude-sonnet, api_key_env: ANTHROPIC_API_KEY }
-    limits: { max_concurrency: 20, rpm: 1000 }
+    limits: { rpm: 1000 }
     workers: { replicas: 2 }
     mock: { time_per_out_token_ms: 20, error_rate: 0.02 }   # large model -> slow
 
   llama-70b:
-    limits: { max_concurrency: 8, rpm: 600 }
+    limits: { rpm: 600 }
     mock: { time_per_out_token_ms: 12, error_rate: 0.01 }   # mid-size model
 
   # Minimal entry: everything else defaulted.

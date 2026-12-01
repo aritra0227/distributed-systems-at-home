@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -18,8 +19,11 @@ type Upstream struct {
 }
 
 type Limits struct {
-	MaxConcurrency int `yaml:"max_concurrency"`
-	RPM            int `yaml:"rpm"`
+	// MaxConcurrency is DERIVED from rpm when unset: ceil(rpm/60 x p99_latency_s x 1.25). Set it only
+	// for a provider with a hard concurrency cap (e.g. a self-hosted vLLM server).
+	MaxConcurrency int     `yaml:"max_concurrency"`
+	RPM            int     `yaml:"rpm"`
+	P99LatencyMs   float64 `yaml:"p99_latency_ms"` // default for mocks: time_per_out_token_ms x 256
 	// Not implemented yet: real providers also limit TOKENS per second/minute (TPM), not just requests.
 	// We could factor that in with e.g. `tokens_per_second`, charging each request
 	// (prompt tokens + max_tokens) against a token bucket before dispatch, and refunding unused output tokens.
@@ -60,6 +64,8 @@ type Model struct {
 	Retry    Retry    `yaml:"retry"`
 	Workers  Workers  `yaml:"workers"`
 	Mock     Mock     `yaml:"mock"`
+
+	ConcurrencyDerived bool `yaml:"-"`
 }
 
 type Config struct {
@@ -68,7 +74,10 @@ type Config struct {
 
 // Three priority classes map to Temporal priority keys (1 = highest, 5 = lowest, 3 = Temporal default).
 // high/normal/low are accepted as aliases.
-var PriorityKeys = map[string]int{"P0": 1, "P1": 3, "P2": 5}
+var PriorityKeys = map[string]int{"P0": 1, "P1": 3, "P2": 4}
+
+// BatchPriorityKey is below every synchronous class: batch only uses spare capacity.
+const BatchPriorityKey = 5
 
 var priorityAliases = map[string]string{
 	"p0": "P0", "p1": "P1", "p2": "P2",
@@ -114,7 +123,7 @@ func Load(path string) (*Config, error) {
 			m.Retry.MaxAttempts = 3
 		}
 		if m.Limits.MaxConcurrency < m.Workers.Replicas {
-			return nil, fmt.Errorf("model %s: max_concurrency %d < replicas %d", name, m.Limits.MaxConcurrency, m.Workers.Replicas)
+			m.Limits.MaxConcurrency = m.Workers.Replicas
 		}
 	}
 	return &c, nil
@@ -131,14 +140,21 @@ func applyDefaults(m *Model) {
 	if m.Upstream.Model == "" {
 		m.Upstream.Model = m.Name
 	}
-	if m.Limits.MaxConcurrency == 0 {
-		m.Limits.MaxConcurrency = 10
-	}
 	if m.Limits.RPM == 0 {
 		m.Limits.RPM = 600
 	}
 	if m.Mock.TimePerOutTokenMs == 0 {
 		m.Mock.TimePerOutTokenMs = 10
+	}
+	if m.Limits.P99LatencyMs == 0 { // mock: worst case = a full 256-token answer
+		m.Limits.P99LatencyMs = m.Mock.TimePerOutTokenMs * 256
+	}
+	if m.Limits.MaxConcurrency == 0 {
+		// Little's law: in-flight = arrival rate x time in system. To sustain the full rpm even when
+		// every call takes p99 latency, we need rps x p99 slots, plus 25% headroom so worker slots
+		// never become the bottleneck (the rpm limit is) and a burst of batch work cannot fill them.
+		m.Limits.MaxConcurrency = int(math.Ceil(float64(m.Limits.RPM) / 60 * m.Limits.P99LatencyMs / 1000 * 1.25))
+		m.ConcurrencyDerived = true
 	}
 }
 
@@ -168,7 +184,13 @@ func (c *Config) Names() []string {
 func TaskQueue(model string) string { return "model-" + model }
 
 // SlotsPerReplica splits the model's global concurrency limit evenly across worker replicas.
-func (m *Model) SlotsPerReplica() int { return m.Limits.MaxConcurrency / m.Workers.Replicas }
+// Derived limits round up (never starve the rpm); explicit provider caps round down (never exceed them).
+func (m *Model) SlotsPerReplica() int {
+	if m.ConcurrencyDerived {
+		return (m.Limits.MaxConcurrency + m.Workers.Replicas - 1) / m.Workers.Replicas
+	}
+	return m.Limits.MaxConcurrency / m.Workers.Replicas
+}
 
 // ActivitiesPerSecond is the task-queue-wide rate limit enforced by the Temporal server.
 func (m *Model) ActivitiesPerSecond() float64 { return float64(m.Limits.RPM) / 60.0 }

@@ -50,13 +50,26 @@ services:
     depends_on:
       temporal: { condition: service_healthy }
 
+  batch:                              # Files + Batches API, SQLite + blob store, batch workflow worker
+    image: dsah:local
+    build: .
+    command: ["batch"]
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      DATA_DIR: /data
+    volumes: ["./models.yaml:/etc/llm/models.yaml:ro", "batch-data:/data"]
+    labels: { prometheus.scrape: "true", prometheus.port: "8081" }
+    restart: unless-stopped
+    depends_on:
+      temporal: { condition: service_healthy }
+
   nginx:
     image: nginx:1.29-alpine
     ulimits: { nofile: { soft: 65535, hard: 65535 } }
     volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
     ports: ["8080:8080"]
     restart: unless-stopped
-    depends_on: [gateway]
+    depends_on: [gateway, batch]
 
   prometheus:
     image: prom/prometheus:latest
@@ -84,3 +97,4 @@ services:
 
 volumes:
   temporal-data:
+  batch-data:

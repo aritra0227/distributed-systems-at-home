@@ -108,3 +108,20 @@ make logs SVC=gateway
 make logs SVC=worker-gpt-4o-mini
 make logs SVC=mock-llm
 ```
+
+## Batch jobs
+
+```bash
+# 1. upload a JSONL file (one {"custom_id","method","url","body"} per line)
+curl -s -F purpose=batch -F file=@batch.jsonl localhost:8080/v1/files
+# 2. start the batch (use the file id from step 1)
+curl -s localhost:8080/v1/batches -H 'X-User-Id: alice' -d '{"input_file_id":"file-..."}'
+# 3. check progress
+curl -s localhost:8080/v1/batches/batch_...
+# 4. download results when status is "completed"
+curl -s localhost:8080/v1/files/file-out-batch_.../content
+# cancel (only the same X-User-Id can cancel)
+curl -s -X POST localhost:8080/v1/batches/batch_.../cancel -H 'X-User-Id: alice'
+```
+
+Batch runs at the lowest priority and pauses automatically while synchronous requests are queued.

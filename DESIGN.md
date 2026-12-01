@@ -106,7 +106,7 @@ models:
 | model name | Task queue `model-<name>` | One per model |
 | `limits.rpm` | Task-queue activities-per-second limit = `rpm / 60` | **Global.** The server enforces it across all workers of the model. |
 | `limits.max_concurrency` | Max concurrent activity slots per worker = `max_concurrency / replicas` | Per replica. Temporal has no queue-wide concurrency cap, so we split it. If a replica dies, capacity drops; it never goes over the limit. |
-| `X-Priority` | Priority key: P0=1, P1=3 (Temporal's default), P2=5 | Per request |
+| `X-Priority` | Priority key: P0=1, P1=3 (Temporal's default), P2=4. Batch items use 5. | Per request |
 | `X-User-Id` | Fairness key (needs `matching.enableFairness` on the server, set in docker-compose.yml) | Per request |
 | `X-Timeout-Ms` | Absolute deadline = arrival time + timeout. Becomes `schedule_to_close_timeout` and is also passed to the activity, which aborts the in-flight model call when it passes. | Per request. Covers queue wait plus all attempts. |
 | `timeouts.attempt_ms` | `start_to_close_timeout` | Per attempt |
@@ -339,3 +339,138 @@ All three tests send identical traffic to `gpt-4o-mini`: 80 req/s for 20 s again
 | 5 | Deadline timeouts were reported as 502. The gRPC deadline reached Temporal before the gateway's own timer fired, so the error was a stream reset, not a timeout. | Classify by the clock: if the deadline has passed, return 504 |
 | 6 | Retries could run past the client's deadline. The SDK derives the activity deadline from the current attempt's schedule time. | Pass the absolute deadline in the activity input; the activity context ends there and aborts the in-flight call |
 | 7 | `claude-sonnet` took 20 s in the mock. The Anthropic adapter defaults `max_tokens` to 1024, and the mock used it as the output length. | Mock output = prompt length capped by `max_tokens` |
+
+---
+
+# Part 2: Adding a batch endpoint
+
+A user uploads a JSONL file of chat requests to the blob store and creates a batch pointing at it. The batch then completes in the background, using only **spare** model capacity. The client polls for status and downloads a results file.
+
+**Batch reuses the sync path: the same per-model task queues, the same workers and the same `ChatCompletion` activity.** The only new pieces are a batch service, SQLite, a blob store and a Temporal workflow.
+
+## Architecture (batch components highlighted)
+
+```mermaid
+flowchart LR
+    client["Clients<br/>curl · OpenAI SDK · k6"]
+    lb["nginx LB"]
+    gw["Gateway pods x3<br/>sync: validate · start activity · await"]
+    bsvc["Batch service<br/>/v1/files · /v1/batches<br/>+ BatchWorkflow worker"]
+    db[("SQLite<br/>batches · items · files")]
+    blob[("Blob store<br/>input + output JSONL")]
+
+    subgraph temporal["Temporal dev server"]
+        direction TB
+        bq["task queue: batch<br/>BatchWorkflow"]
+        tq1["task queue<br/>model-gpt-4o-mini"]
+        tq2["task queue<br/>model-claude-sonnet"]
+        tq3["task queue<br/>model-llama-70b"]
+    end
+
+    w1["Workers gpt-4o-mini"]
+    w2["Workers claude-sonnet"]
+    w3["Workers llama-70b"]
+    mock["mock-llm"]
+
+    client --> lb
+    lb -- "/v1/chat/completions" --> gw
+    lb -- "/v1/files, /v1/batches" --> bsvc
+    bsvc --> db
+    bsvc --> blob
+    bsvc -- "start workflow / cancel" --> bq
+    bq -- "Ingest · Dispatch · Finalize" --> bsvc
+    gw -- "P0/P1/P2 (keys 1/3/4)" --> tq1
+    bsvc -- "batch items, key 5, only when no sync backlog" --> tq1
+    bsvc --> tq2
+    bsvc --> tq3
+    gw --> tq2
+    gw --> tq3
+    tq1 --> w1
+    tq2 --> w2
+    tq3 --> w3
+    w1 --> mock
+    w2 --> mock
+    w3 --> mock
+
+    classDef batch fill:#fde68a,stroke:#b45309,stroke-width:3px,color:#000
+    class bsvc,db,blob,bq batch
+```
+
+## API (OpenAI Batch API shape)
+
+```bash
+# 1. upload a JSONL blob: one {"custom_id","method","url","body"} per line
+curl -s -F purpose=batch -F file=@batch.jsonl localhost:8080/v1/files      # -> {"id":"file-...","blob_path":...}
+# 2. create the batch, pointing at the blob (input_file_id, or input_blob_path inside the blob store)
+curl -s localhost:8080/v1/batches -H 'X-User-Id: alice' -d '{"input_file_id":"file-...","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+# 3. poll
+curl -s localhost:8080/v1/batches/batch_...                                  # status + request_counts
+# 4. download results
+curl -s localhost:8080/v1/files/file-out-batch_.../content
+# cancel (owner only)
+curl -s -X POST localhost:8080/v1/batches/batch_.../cancel -H 'X-User-Id: alice'
+```
+
+## Components added
+
+| Component | Responsibility |
+|---|---|
+| **Batch service** (`cmd/batch`) | Serves the Files + Batches API, owns SQLite and the blob store, and runs the Temporal worker for `BatchWorkflow`. nginx routes `/v1/files` and `/v1/batches` to it. Single replica, because SQLite has a single writer. |
+| **SQLite** | `files`, `batches(id, owner, status, ...)`, `items(batch_id, idx, custom_id, model, body, status, response, error)`. Item state: `pending → submitted → completed / failed / cancelled`. |
+| **Blob store** | A volume holding the input JSONL and the output JSONL (OpenAI batch output format). |
+| **BatchWorkflow** (one per batch, workflow ID = batch ID) | Runs three activities in order: **Ingest** (blob into SQLite, idempotent), **Dispatch** (long-running, heartbeats, unlimited retries), **Finalize** (write the output blob, mark the batch completed or cancelled). |
+
+## Batch semantics
+
+- **No timeout and no priority.** Every item gets priority key **5**, below every sync class (P0=1, P1=3, P2=4). Items have no `schedule_to_close`, only a per-attempt timeout.
+- **Unlimited retries** with backoff from 1 s up to 60 s. Only a non-retryable bad request marks an item `failed`.
+- **Only the owner can cancel.** `POST /v1/batches/{id}/cancel` requires the same `X-User-Id`. It cancels the workflow, which cancels the Dispatch activity. Dispatch then cancels every outstanding item activity and marks the remaining items `cancelled`, and Finalize still writes the partial output.
+- **Fairness:** the fairness key is `batch-<owner>`, so batches from different users share spare capacity fairly.
+
+## Keeping batch from affecting sync requests
+
+1. **Priority:** when a worker slot frees up, Temporal always dispatches queued sync tasks (keys 1–4) before batch tasks (key 5).
+2. **Backpressure from the task queue:** every 500 ms, Dispatch reads `DescribeTaskQueue` per-priority backlog for each model.
+   - **Sync backlog > 0:** pause. No new batch items are added (`batch_paused{model}=1`).
+   - **Sync backlog = 0:** top up the batch backlog to about **2 s of work** (`ceil(rps × 2)`), and cap in-flight batch items at `max_concurrency + target`.
+
+   So batch fills the queue as fast as the model can take it while it's idle, and backs off as soon as sync traffic queues.
+3. **Headroom in worker slots:** `max_concurrency` has 25% headroom over `rps × p99 latency` (Part 1, section 2).
+   - Batch can use the full rpm, but it can't occupy every slot.
+   - The rpm rate limit is the only shared resource, and it is handed out in priority order.
+   - A sync request waits at most one dispatch interval behind batch work.
+
+## Fault tolerance (batch)
+
+| Failure | Behavior |
+|---|---|
+| Batch service crashes | Temporal retries Dispatch. Dispatch **re-attaches** to items already `submitted` (activity ID = `<batch>-<idx>`, duplicates rejected), so no model call is repeated, then continues with `pending` items. Accepted batches are durable in SQLite plus Temporal. |
+| Model worker crashes | Same as sync: the item activity is retried, without limit. |
+| Model down for a long time | Items keep retrying with backoff up to 60 s until the model recovers or the user cancels. |
+
+## Known limits / next steps
+
+- Several batches for the same model each read the same batch backlog, so together they can overshoot the 2 s target. A shared per-model dispatcher would fix this.
+- SQLite plus a single batch-service replica is a single point of failure. Production would use Postgres plus object storage (S3/GCS) and multiple replicas.
+- Batch items are submitted one RPC at a time. Very large batches would need bulk submission or a child workflow per chunk.
+
+---
+
+## Part 1 addendum: how `max_concurrency` is derived
+
+```
+max_concurrency = ceil( rpm/60  ×  p99_latency_s  ×  1.25 )      # Little's law + 25% headroom
+p99_latency_ms  = time_per_out_token_ms × 256                      # default for mocks (a full 256-token answer)
+slots per worker replica = ceil(max_concurrency / replicas)
+```
+
+Little's law: in-flight = arrival rate × time in system. With `rps × p99` slots, the workers can sustain the **full rpm even when every call is slow**, so the rpm limit, not worker slots, is what binds. The 25% headroom keeps slots free for sync requests while batch runs at full rate.
+
+| Model | rpm | p99 latency | max_concurrency |
+|---|---|---|---|
+| gpt-4o-mini | 3000 | 4 ms × 256 = 1.02 s | ceil(50 × 1.02 × 1.25) = 64 |
+| claude-sonnet | 1000 | 20 ms × 256 = 5.12 s | ceil(16.7 × 5.12 × 1.25) = 107 |
+| llama-70b | 600 | 12 ms × 256 = 3.07 s | ceil(10 × 3.07 × 1.25) = 39 |
+| tiny-1b | 600 | 2 ms × 256 = 0.51 s | ceil(10 × 0.51 × 1.25) = 7 |
+
+Set `max_concurrency` explicitly only for a provider with a hard concurrency cap. Explicit caps are split across replicas rounding down, so they are never exceeded.

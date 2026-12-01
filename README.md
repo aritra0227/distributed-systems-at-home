@@ -3,7 +3,7 @@
 An OpenAI-compatible gateway in front of several LLMs. Each request carries a **priority** and a **timeout**. Each model has its own rate limits, its own **Temporal task queue** and its own **worker pool**, all defined in [`models.yaml`](models.yaml).
 
 - Design, diagrams and fault tolerance: [DESIGN.md](DESIGN.md)
-- Planned batch API: [BATCH_P2.md](BATCH_P2.md)
+- Batch API (Part 2 of the design): [DESIGN.md](DESIGN.md#part-2-adding-a-batch-endpoint)
 - **How to operate it: [OPERATIONS.md](OPERATIONS.md)**
 
 ```
@@ -73,7 +73,7 @@ client.chat.completions.create(model="claude-sonnet", messages=[{"role": "user",
 
 | Header | Values |
 |---|---|
-| `X-Priority` (request) | `P0` \| `P1` (default) \| `P2`. Maps to Temporal priority keys 1 / 3 / 5. Aliases: high / normal / low. |
+| `X-Priority` (request) | `P0` \| `P1` (default) \| `P2`. Maps to Temporal priority keys 1 / 3 / 4 (batch uses 5). Aliases: high / normal / low. |
 | `X-User-Id` (request) | Fairness key: same-priority requests are interleaved across users so one user's burst can't hog a model |
 | `X-Timeout-Ms` (request) | Default `30000`, range 100 to 120000. Covers queue wait plus all retries. At the deadline, the in-flight model call is aborted and you get a 504. |
 | `Idempotency-Key` (request, optional) | A retry with the same key attaches to the existing execution instead of calling the model again. |
