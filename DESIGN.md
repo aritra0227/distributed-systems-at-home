@@ -256,7 +256,7 @@ Adding workers past the ceiling does not help. A separate test pushes total load
 | mock-llm | `mock_limit_exceeded_total{model}`, `mock_inflight{model}` | `mock_limit_exceeded_total` should always be 0. This proves we respect rate limits. |
 
 Prometheus finds every container labelled `prometheus.scrape=true` through Docker service discovery, so new models and replicas are scraped with no config change. The Grafana dashboard **LLM Gateway** is provisioned automatically at http://localhost:3000.
-| Temporal Web UI | Per-request history: attempts, errors, timings | Debugging individual requests |
+| Temporal Web UI (http://localhost:8233/namespaces/default/activities) | Per-request history: attempts, errors, timings | Debugging individual requests |
 
 The Grafana dashboard has one row per model (rps by status, p50/p95/p99 by priority, backlog, slot utilization) and one row for the Temporal server.
 

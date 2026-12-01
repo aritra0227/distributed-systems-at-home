@@ -44,7 +44,7 @@ make down     # stop (make down ARGS=-v also wipes Temporal state)
 | What | URL |
 |---|---|
 | Gateway (via nginx) | http://localhost:8080 |
-| Temporal Web UI: every request, its attempts and errors | http://localhost:8233 |
+| Temporal Web UI: every request (Standalone Activity), its attempts and errors | http://localhost:8233/namespaces/default/activities |
 | **Grafana: "LLM Gateway" dashboard**, no login | http://localhost:3000 |
 | Prometheus | http://localhost:9090 |
 | mock-llm (fault injection) | http://localhost:9000 |
