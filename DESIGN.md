@@ -440,6 +440,26 @@ curl -s -X POST localhost:8080/v1/batches/batch_.../cancel -H 'X-User-Id: alice'
    - The rpm rate limit is the only shared resource, and it is handed out in priority order.
    - A sync request waits at most one dispatch interval behind batch work.
 
+### Measured (`make lt-6-batch-isolation`)
+
+A 3000-item batch runs on `gpt-4o-mini` while sync test 3 (80 req/s for 20 s) hits the same model.
+
+| Sync class | Alone: success / p99 | With batch: success / p99 |
+|---|---|---|
+| P0 + 5 s | 100% / 2.3 s | 99.6% / 2.8 s |
+| P1 + 15 s | 100% / 2.2 s | 100% / 5.8 s |
+| P2 + 30 s | 100% / 13.3 s | 99.7% / 19.7 s |
+
+- **Batch:** paused during the burst, then completed 3000/3000 in 98 s.
+- **Isolation is good but not perfect:** sync success held, but latency rose and 3 of 1257 sync requests timed out.
+- **Likely causes (not verified):**
+  - About 2 s of batch work is already queued or in flight when a burst starts, and the dispatcher only reacts within 0.5–1.5 s (stats polling).
+  - Batch and sync share the single Temporal dev server and laptop CPU.
+- **Next steps:**
+  - Shrink the batch top-up target.
+  - Reserve part of the rpm for sync (cap batch at, say, 80%).
+  - Have the gateway signal sync pressure directly instead of polling.
+
 ## Fault tolerance (batch)
 
 | Failure | Behavior |

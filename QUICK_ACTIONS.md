@@ -67,7 +67,7 @@ make lt-6-batch-isolation                         # 3000-item batch + sync test 
 
 - **`lt-5-batch`** prints progress every second, then a summary: elapsed time, items/s, completed/failed and the output file URL.
 - **`lt-6-batch-isolation`** runs a sync priority test while a batch is in progress, then prints the sync results next to `lt-3` run alone (run `make lt-3-priority` first).
-  - **Expected:** the sync numbers match. The batch pauses while sync requests are queued and finishes once sync load stops.
+  - **Measured:** sync success stays ~100% (99.8% vs 100% alone). Sync latency rises somewhat (P1 p99 2.2 s → 5.8 s). The batch pauses during the sync burst and finishes afterwards (3000/3000 in 98 s).
 
 ## Where data lives
 
